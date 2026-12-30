@@ -485,10 +485,10 @@ index eccb836..80120b1 100644
  static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
 diff --git a/ggml/src/ggml-cuda/flat-kv-pool.cu b/ggml/src/ggml-cuda/flat-kv-pool.cu
 new file mode 100644
-index 000000000..ce8c32849
+index 000000000..100e46bd7
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/flat-kv-pool.cu
-@@ -0,0 +1,1272 @@
+@@ -0,0 +1,1612 @@
 +#include "flat-kv-pool.cuh"
 +#include "common-context.cuh"
 +#include "common-launch.cuh"
@@ -498,6 +498,7 @@ index 000000000..ce8c32849
 +#include <algorithm>
 +#include <cstdint>
 +#include <cstring>
++#include <mutex>
 +
 +static const ggml_flat_kv_layer_desc * flat_kv_get_desc(const ggml_tensor * op) {
 +    int64_t addr = 0;
@@ -541,6 +542,53 @@ index 000000000..ce8c32849
 +// Copies n_tokens quantized K/V rows written into GPU resident pool_k/pool_v
 +// out to GPU-mapped pinned host arch_k/arch_v, updates ring_cell[], and keeps
 +// any already-cached cold pool slot coherent if an older cell was reused.
++// ============================================================================
++// 0. Per-Rung Architecture Dispatch (#if __CUDA_ARCH__ across sm_61..sm_120a)
++// ============================================================================
++#if defined(__CUDA_ARCH__)
++#  if __CUDA_ARCH__ >= 1000
++#    define FLAT_HAS_DYNAMIC_SMEM_GEN 1
++#    define FLAT_HAS_L1_NOALLOC       1
++#    define FLAT_L2_PF_256B           1
++#    define FLAT_HAS_V8_256B          ((__CUDACC_VER_MAJOR__ > 12) || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 9))
++#    define FLAT_GEN_SMEM_WORDS       ((__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210) ? 4096 : 8192)
++#  elif __CUDA_ARCH__ >= 900
++#    define FLAT_HAS_DYNAMIC_SMEM_GEN 1
++#    define FLAT_HAS_L1_NOALLOC       1
++#    define FLAT_L2_PF_256B           1
++#    define FLAT_HAS_V8_256B          0
++#    define FLAT_GEN_SMEM_WORDS       8192
++#  elif __CUDA_ARCH__ >= 800
++#    define FLAT_HAS_DYNAMIC_SMEM_GEN 1
++#    define FLAT_HAS_L1_NOALLOC       1
++#    define FLAT_L2_PF_256B           0
++#    define FLAT_HAS_V8_256B          0
++#    define FLAT_GEN_SMEM_WORDS       ((__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 870) ? 8192 : 4096)
++#  elif __CUDA_ARCH__ >= 700
++#    define FLAT_HAS_DYNAMIC_SMEM_GEN 1
++#    define FLAT_HAS_L1_NOALLOC       0
++#    define FLAT_L2_PF_256B           0
++#    define FLAT_HAS_V8_256B          0
++#    define FLAT_GEN_SMEM_WORDS       4096
++#  else
++#    define FLAT_HAS_DYNAMIC_SMEM_GEN 0
++#    define FLAT_HAS_L1_NOALLOC       0
++#    define FLAT_L2_PF_256B           0
++#    define FLAT_HAS_V8_256B          0
++#    define FLAT_GEN_SMEM_WORDS       4096
++#  endif
++#else
++#  define FLAT_HAS_DYNAMIC_SMEM_GEN 0
++#  define FLAT_HAS_L1_NOALLOC       0
++#  define FLAT_L2_PF_256B           0
++#  define FLAT_HAS_V8_256B          0
++#  define FLAT_GEN_SMEM_WORDS       4096
++#endif
++
++// Exact host-side unsigned 31-bit division parameters for flat_divmod_pos().
++// If d is a power of 2: mul = 0, sh = ctz(d).
++// Otherwise (non-pow2 d >= 3): l = 32 - clz(d - 1), mul = ceil(2^(31+l) / d), sh = l - 1.
++// Exact for every 0 <= x <= 0x7FFFFFFFu (all valid non-negative int32_t KV cell indices).
 +struct flat_kv_div_params {
 +    uint32_t d;
 +    uint32_t mul;
@@ -595,29 +643,111 @@ index 000000000..ce8c32849
 +    return r;
 +}
 +
++__device__ __forceinline__ int flat_shfl_up(int val, int delta) {
++#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
++    int res;
++    asm volatile("shfl.sync.up.b32 %0, %1, %2, 0x0, 0xffffffff;" : "=r"(res) : "r"(val), "r"(delta));
++    return res;
++#else
++    return __shfl_up_sync(0xffffffffu, val, delta);
++#endif
++}
++
++__device__ __forceinline__ uint4 flat_ld_host_v4(const uint4 * ptr) {
++#if FLAT_HAS_L1_NOALLOC && FLAT_L2_PF_256B
++    uint4 v;
++    asm volatile("ld.global.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
++                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
++                 : "l"(ptr));
++    return v;
++#elif FLAT_HAS_L1_NOALLOC
++    uint4 v;
++    asm volatile("ld.global.L1::no_allocate.L2::128B.v4.u32 {%0,%1,%2,%3}, [%4];"
++                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
++                 : "l"(ptr));
++    return v;
++#else
++    return __ldcs(ptr);
++#endif
++}
++
++__device__ __forceinline__ void flat_st_host_v4(uint4 * ptr, uint4 v) {
++#if FLAT_HAS_L1_NOALLOC
++    asm volatile("st.global.L1::no_allocate.v4.u32 [%0], {%1,%2,%3,%4};"
++                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
++#else
++    __stcs(ptr, v);
++#endif
++}
++
++#if FLAT_HAS_V8_256B
++struct alignas(32) flat_u32x8 {
++    uint32_t r0, r1, r2, r3, r4, r5, r6, r7;
++};
++
++__device__ __forceinline__ flat_u32x8 flat_ld_host_v8(const flat_u32x8 * ptr) {
++    flat_u32x8 v;
++    asm volatile("ld.global.L1::no_allocate.L2::256B.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
++                 : "=r"(v.r0), "=r"(v.r1), "=r"(v.r2), "=r"(v.r3),
++                   "=r"(v.r4), "=r"(v.r5), "=r"(v.r6), "=r"(v.r7)
++                 : "l"(ptr));
++    return v;
++}
++
++__device__ __forceinline__ void flat_st_host_v8(flat_u32x8 * ptr, flat_u32x8 v) {
++    asm volatile("st.global.L1::no_allocate.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
++                 :: "l"(ptr),
++                    "r"(v.r0), "r"(v.r1), "r"(v.r2), "r"(v.r3),
++                    "r"(v.r4), "r"(v.r5), "r"(v.r6), "r"(v.r7));
++}
++#endif
++
 +// ============================================================================
-+// 1. ggml_internal_flat_kv_archive
++// 1. ggml_internal_flat_kv_archive (templated stride -> 0 MUFU.RCP on sm_100a+)
 +// ============================================================================
-+static __device__ __forceinline__ void copy_row_bytes(
++template <int BLOCK_THREADS, bool IS_HOST_DST>
++static __device__ __forceinline__ void copy_row_bytes_t(
 +        char * __restrict__       dst,
 +        const char * __restrict__ src,
-+        size_t                    nbytes,
-+        int                       lane,
-+        int                       stride) {
-+    if ((((uintptr_t) dst | (uintptr_t) src | nbytes) & 15) == 0) {
++        uint32_t                  nbytes,
++        uint32_t                  lane) {
++    const uintptr_t align_mask = (uintptr_t) dst | (uintptr_t) src | nbytes;
++#if FLAT_HAS_V8_256B
++    if ((align_mask & 31u) == 0u) {
++        flat_u32x8 *       d8 = reinterpret_cast<flat_u32x8 *>(dst);
++        const flat_u32x8 * s8 = reinterpret_cast<const flat_u32x8 *>(src);
++        const uint32_t     n8 = nbytes >> 5;
++        for (uint32_t i = lane; i < n8; i += BLOCK_THREADS) {
++            const flat_u32x8 v = s8[i];
++            if constexpr (IS_HOST_DST) {
++                flat_st_host_v8(d8 + i, v);
++            } else {
++                d8[i] = v;
++            }
++        }
++        return;
++    }
++#endif
++    if ((align_mask & 15u) == 0u) {
 +        uint4 *       d4 = reinterpret_cast<uint4 *>(dst);
 +        const uint4 * s4 = reinterpret_cast<const uint4 *>(src);
-+        const size_t  n4 = nbytes >> 4;
-+        for (size_t i = lane; i < n4; i += stride) {
-+            d4[i] = s4[i];
++        const uint32_t n4 = nbytes >> 4;
++        for (uint32_t i = lane; i < n4; i += BLOCK_THREADS) {
++            const uint4 v = s4[i];
++            if constexpr (IS_HOST_DST) {
++                flat_st_host_v4(d4 + i, v);
++            } else {
++                d4[i] = v;
++            }
 +        }
 +    } else {
-+        for (size_t i = lane; i < nbytes; i += stride) {
++        for (uint32_t i = lane; i < nbytes; i += BLOCK_THREADS) {
 +            dst[i] = src[i];
 +        }
 +    }
 +}
 +
++template <int BLOCK_THREADS>
 +static __global__ void flat_kv_archive_kernel(
 +        char * __restrict__          pool_k,
 +        char * __restrict__          pool_v,
@@ -627,8 +757,8 @@ index 000000000..ce8c32849
 +        int32_t * __restrict__       dep_out,
 +        char * __restrict__          arch_k,
 +        char * __restrict__          arch_v,
-+        const size_t                 row_bytes_k,
-+        const size_t                 row_bytes_v,
++        const uint32_t               row_bytes_k,
++        const uint32_t               row_bytes_v,
 +        const int64_t                n_tokens,
 +        const int32_t                kv_size,
 +        const flat_kv_div_params     grp_div,
@@ -649,20 +779,21 @@ index 000000000..ce8c32849
 +    }
 +
 +    const uint32_t cu        = static_cast<uint32_t>(c);
++    const uint32_t lane      = threadIdx.x;
 +    const size_t   stage_row = size_t(stage_base) + size_t(t);
-+    const char *   src_k     = pool_k + stage_row * row_bytes_k;
-+    const char *   src_v     = pool_v + stage_row * row_bytes_v;
-+    char *         dst_k     = arch_k + size_t(cu) * row_bytes_k;
-+    char *         dst_v     = arch_v + size_t(cu) * row_bytes_v;
++    const char *   src_k     = pool_k + stage_row * size_t(row_bytes_k);
++    const char *   src_v     = pool_v + stage_row * size_t(row_bytes_v);
++    char *         dst_k     = arch_k + size_t(cu) * size_t(row_bytes_k);
++    char *         dst_v     = arch_v + size_t(cu) * size_t(row_bytes_v);
 +
-+    // 1. Always write quantized bytes to pinned host archive (cells are distinct per ubatch)
-+    copy_row_bytes(dst_k, src_k, row_bytes_k, threadIdx.x, blockDim.x);
-+    copy_row_bytes(dst_v, src_v, row_bytes_v, threadIdx.x, blockDim.x);
++    // 1. Always write quantized bytes to pinned host archive (streaming bypass avoids L1 pollution)
++    copy_row_bytes_t<BLOCK_THREADS, true>(dst_k, src_k, row_bytes_k, lane);
++    copy_row_bytes_t<BLOCK_THREADS, true>(dst_v, src_v, row_bytes_v, lane);
 +
-+    // 2. Write to resident sink/ring row ONLY for the collision-free winner (ring_dst >= 0)
++    // 2. Write to resident sink/ring row ONLY for the collision-free winner (cached in GPU L2)
 +    if (ring_dst >= 0) {
-+        copy_row_bytes(pool_k + size_t(ring_dst) * row_bytes_k, src_k, row_bytes_k, threadIdx.x, blockDim.x);
-+        copy_row_bytes(pool_v + size_t(ring_dst) * row_bytes_v, src_v, row_bytes_v, threadIdx.x, blockDim.x);
++        copy_row_bytes_t<BLOCK_THREADS, false>(pool_k + size_t(ring_dst) * size_t(row_bytes_k), src_k, row_bytes_k, lane);
++        copy_row_bytes_t<BLOCK_THREADS, false>(pool_v + size_t(ring_dst) * size_t(row_bytes_v), src_v, row_bytes_v, lane);
 +    }
 +
 +    // 3. Maintain coherence if group g happens to be cached in the cold pool
@@ -671,11 +802,11 @@ index 000000000..ce8c32849
 +    const int32_t slot = pool_meta[g];
 +    if (slot >= 0) {
 +        const size_t cold_row = size_t(sink_tokens + local_ring_tokens) + size_t(slot) * grp_div.d + size_t(g_rem);
-+        copy_row_bytes(pool_k + cold_row * row_bytes_k, src_k, row_bytes_k, threadIdx.x, blockDim.x);
-+        copy_row_bytes(pool_v + cold_row * row_bytes_v, src_v, row_bytes_v, threadIdx.x, blockDim.x);
++        copy_row_bytes_t<BLOCK_THREADS, false>(pool_k + cold_row * size_t(row_bytes_k), src_k, row_bytes_k, lane);
++        copy_row_bytes_t<BLOCK_THREADS, false>(pool_v + cold_row * size_t(row_bytes_v), src_v, row_bytes_v, lane);
 +    }
 +
-+    if (threadIdx.x == 0) {
++    if (lane == 0u) {
 +        if (ring_dst >= 0 && c >= sink_tokens) {
 +            const uint32_t r_idx = flat_mod_pos(cu, ring_div);
 +            pool_meta[off_ring_cell + int32_t(r_idx)] = int32_t(cu);
@@ -722,31 +853,54 @@ index 000000000..ce8c32849
 +    }
 +    GGML_ASSERT(n_tokens <= d->stage_size);
 +
++    GGML_ASSERT(d->row_bytes_k <= UINT32_MAX && d->row_bytes_v <= UINT32_MAX);
 +    const dim3 grid(static_cast<unsigned int>(n_tokens), 1, 1);
-+    const dim3 block((d->row_bytes_k <= 1024u) ? 32u : 64u, 1, 1);
 +    const flat_kv_div_params grp_div  = flat_kv_make_div(d->group_size);
 +    const flat_kv_div_params ring_div = flat_kv_make_div(d->local_ring_tokens);
-+    flat_kv_archive_kernel<<<grid, block, 0, ctx.stream()>>>(
-+        static_cast<char *>(cpy_k->data),
-+        static_cast<char *>(cpy_v->data),
-+        static_cast<const int64_t *>(k_idxs->data),
-+        static_cast<const int64_t *>(gpu_idxs->data),
-+        static_cast<int32_t *>(pool_meta->data),
-+        static_cast<int32_t *>(dst->data),
-+        d->arch_k,
-+        d->arch_v,
-+        d->row_bytes_k,
-+        d->row_bytes_v,
-+        n_tokens,
-+        d->kv_size,
-+        grp_div,
-+        d->sink_tokens,
-+        d->local_ring_tokens,
-+        ring_div,
-+        d->stage_base,
-+        d->off_ring_cell);
++    if (d->row_bytes_k <= 1024u) {
++        flat_kv_archive_kernel<32><<<grid, dim3(32, 1, 1), 0, ctx.stream()>>>(
++            static_cast<char *>(cpy_k->data),
++            static_cast<char *>(cpy_v->data),
++            static_cast<const int64_t *>(k_idxs->data),
++            static_cast<const int64_t *>(gpu_idxs->data),
++            static_cast<int32_t *>(pool_meta->data),
++            static_cast<int32_t *>(dst->data),
++            d->arch_k,
++            d->arch_v,
++            static_cast<uint32_t>(d->row_bytes_k),
++            static_cast<uint32_t>(d->row_bytes_v),
++            n_tokens,
++            d->kv_size,
++            grp_div,
++            d->sink_tokens,
++            d->local_ring_tokens,
++            ring_div,
++            d->stage_base,
++            d->off_ring_cell);
++    } else {
++        flat_kv_archive_kernel<64><<<grid, dim3(64, 1, 1), 0, ctx.stream()>>>(
++            static_cast<char *>(cpy_k->data),
++            static_cast<char *>(cpy_v->data),
++            static_cast<const int64_t *>(k_idxs->data),
++            static_cast<const int64_t *>(gpu_idxs->data),
++            static_cast<int32_t *>(pool_meta->data),
++            static_cast<int32_t *>(dst->data),
++            d->arch_k,
++            d->arch_v,
++            static_cast<uint32_t>(d->row_bytes_k),
++            static_cast<uint32_t>(d->row_bytes_v),
++            n_tokens,
++            d->kv_size,
++            grp_div,
++            d->sink_tokens,
++            d->local_ring_tokens,
++            ring_div,
++            d->stage_base,
++            d->off_ring_cell);
++    }
 +    CUDA_CHECK(cudaGetLastError());
 +}
++
 +
 +// ============================================================================
 +// 2. Shared Pool Update Helpers (Zero clones, Zero LDS.8/STS.8, Zero int div)
@@ -755,12 +909,49 @@ index 000000000..ce8c32849
 +constexpr int FLAT_FAST_BIT_WORDS  = FLAT_FAST_MAX_GROUPS / 32; // 2048
 +constexpr int FLAT_FAST_MAX_CAP    = 3584;                      // 256 * 14
 +constexpr int FLAT_FAST_HIT_WORDS  = (FLAT_FAST_MAX_CAP + 31) / 32; // 112 (448 B vs 3584 B)
-+constexpr int FLAT_GEN_SMEM_WORDS  = 4096;                      // 16 KiB covers up to 512K ctx (131072 groups)
++
++// Computes dynamic SMEM layout for general_smem_kernel (all intermediate buffers in SMEM).
++// Overlaps cold_bits[n_bit_words] with idle_slots[cap] (uint16_t), since cold_bits dies after step 2.
++struct flat_gen_smem_layout {
++    size_t off_cold_or_idle_slots; // byte offset: uint32_t[n_bit_words] / uint16_t[cap]
++    size_t off_cold;               // uint32_t[cap]
++    size_t off_idle_ids;           // uint32_t[cap]
++    size_t off_cold_slot;          // uint16_t[cap]
++    size_t off_hit_bits;           // uint32_t[n_hit_words]
++    size_t total_bytes;
++};
++
++__host__ __device__ __forceinline__ flat_gen_smem_layout flat_make_gen_smem_layout(
++        int32_t max_groups,
++        int32_t cap) {
++    const size_t n_bit_words = size_t((max_groups + 31) >> 5);
++    const size_t n_hit_words = size_t((cap + 31) >> 5);
++    const size_t b_bits      = n_bit_words * sizeof(uint32_t);
++    const size_t b_islots    = size_t(cap) * sizeof(uint16_t);
++    const size_t b_union     = (b_bits > b_islots) ? b_bits : b_islots;
++    const size_t b_cold      = size_t(cap) * sizeof(uint32_t);
++    const size_t b_cslot     = size_t(cap) * sizeof(uint16_t);
++    const size_t b_hit       = n_hit_words * sizeof(uint32_t);
++
++    flat_gen_smem_layout l = {};
++    l.off_cold_or_idle_slots = 0u;
++    size_t cur = ((b_union + 15u) & ~size_t(15u));
++    l.off_cold = cur;
++    cur += ((b_cold + 15u) & ~size_t(15u));
++    l.off_idle_ids = cur;
++    cur += ((b_cold + 15u) & ~size_t(15u));
++    l.off_cold_slot = cur;
++    cur += ((b_cslot + 15u) & ~size_t(15u));
++    l.off_hit_bits = cur;
++    cur += ((b_hit + 15u) & ~size_t(15u));
++    l.total_bytes = cur;
++    return l;
++}
 +
 +__device__ __forceinline__ int flat_warp_scan_inc(int v, int lane) {
 +#pragma unroll
 +    for (int d = 1; d < 32; d <<= 1) {
-+        int x = __shfl_up_sync(0xffffffffu, v, d);
++        int x = flat_shfl_up(v, d);
 +        if (lane >= d) {
 +            v += x;
 +        }
@@ -817,7 +1008,7 @@ index 000000000..ce8c32849
 +                }
 +            }
 +        }
-+        const int32_t prev_g = __shfl_up_sync(0xffffffffu, g, 1);
++        const int32_t prev_g = flat_shfl_up(g, 1);
 +        if (g >= 0 && (lane == 0 || g != prev_g)) {
 +            atomicOr(&cold_bits[static_cast<uint32_t>(g) >> 5], 1u << (static_cast<uint32_t>(g) & 31u));
 +        }
@@ -949,8 +1140,7 @@ index 000000000..ce8c32849
 +    }
 +}
 +
-+// Fast static shared-memory pool update kernel (~43.5 KiB smem, 0 LDS.8/STS.8).
-+// Handles arbitrary n_elems whenever max_groups <= 65536 and cap <= 3584.
++// Fast static shared-memory pool update kernel (~43.5 KiB smem, fits sm_61..sm_120a, 0 LDS.8/STS.8).
 +static __global__ void flat_kv_pool_update_fast_kernel(
 +        const int32_t * __restrict__ sel_rows,
 +        int32_t * __restrict__       mapped_rows,
@@ -996,13 +1186,11 @@ index 000000000..ce8c32849
 +    const int     n_bit_words   = (max_groups + 31) >> 5;
 +    const int     n_hit_words   = (cap + 31) >> 5;
 +
-+    // 1. Clear bitsets in shared memory, scan sel_rows with warp-deduped atomicOr
 +    flat_init_update_bitsets(d_state, u.cold_bits, s_hit_bits, s_scalars, n_bit_words, n_hit_words, tid);
 +
 +    flat_mark_cold_bits(sel_rows, d_ring_cell, u.cold_bits, n_elems, kv_size, sink_tokens, grp_div, ring_div, tid);
 +    __syncthreads();
 +
-+    // 2. Compact u.cold_bits in ascending order into s_cold[0..n_cold-1]
 +    constexpr int WCHUNK = 8;
 +    const int wbase = tid * WCHUNK;
 +    uint32_t local_words[WCHUNK];
@@ -1021,7 +1209,6 @@ index 000000000..ce8c32849
 +    }
 +    __syncthreads();
 +
-+    // Overflow check BEFORE reading d_lru_ids/d_lru_slots from global memory
 +    if (flat_handle_cold_overflow(d_state, d_overflow, n_cold, cap, tid)) {
 +        return;
 +    }
@@ -1046,7 +1233,6 @@ index 000000000..ce8c32849
 +    }
 +    __syncthreads();
 +
-+    // 3. Lookup loc[g] for sorted s_cold[0..n_cold-1], mark s_hit_bits (32-bit atomicOr, 0 STS.8)
 +    for (int i = tid; i < n_cold; i += 256) {
 +        const int32_t slot = d_loc[s_cold[i]];
 +        if (slot >= 0) {
@@ -1058,7 +1244,6 @@ index 000000000..ce8c32849
 +    }
 +    __syncthreads();
 +
-+    // 4. Parallel stream compaction of idle entries in s_lru_ids[0..fill-1]
 +    constexpr int CHUNK = 14;
 +    const int base = tid * CHUNK;
 +    int idle_cnt = 0;
@@ -1096,7 +1281,6 @@ index 000000000..ce8c32849
 +    const int fresh_avail = s_scalars[6];
 +    const int new_fill    = s_scalars[7];
 +
-+    // 5. Clear loc[evicted] = -1, then rank & assign slots to misses
 +    for (int j = tid; j < n_evict; j += 256) {
 +        d_loc[u.idle.ids[j]] = -1;
 +    }
@@ -1132,7 +1316,6 @@ index 000000000..ce8c32849
 +    }
 +    __syncthreads();
 +
-+    // 6. Write updated LRU queue coalesced to global memory
 +    for (int i = tid; i < new_fill; i += 256) {
 +        if (i < old) {
 +            d_lru_ids[i]   = int32_t(u.idle.ids[n_evict + i]);
@@ -1144,22 +1327,28 @@ index 000000000..ce8c32849
 +        }
 +    }
 +
-+    // 7. Map sel_rows -> mapped_rows and update stats
 +    flat_map_rows_and_stats(
 +        sel_rows, mapped_rows, d_loc, d_ring_cell, d_state,
 +        n_elems, kv_size, sink_tokens, resident_rows, cap,
 +        new_fill, n_miss, n_evict, n_cold, grp_div, ring_div, tid);
 +}
 +
-+// Fully 256-thread parallel general kernel for arbitrary max_groups (>65536 / 512K+)
-+// and arbitrary cap (>3584). Uses 16 KiB SMEM cold bitset fast-path when n_bit_words <= 4096
-+// (covers up to 512K ctx = 131072 groups) and exact chunked parallel scans for any cap.
-+static __global__ void flat_kv_pool_update_general_kernel(
++// Shared body for both dynamic-SMEM (sm_70..sm_120a, SlotT=uint16_t, 0 global scratch)
++// and global-scratch fallback (sm_61 / sm_75 >64 KiB / giant cap, SlotT=int32_t).
++template <typename SlotT>
++__device__ __forceinline__ void flat_general_update_body(
 +        const int32_t * __restrict__ sel_rows,
 +        int32_t * __restrict__       mapped_rows,
 +        int32_t * __restrict__       pool_meta,
-+        int32_t * __restrict__       scratch, // [n_bit_words + 5*cap]
 +        int32_t * __restrict__       d_overflow,
++        uint32_t *                   cold_bits,
++        int32_t *                    buf_cold,
++        SlotT *                      buf_cold_slot,
++        int32_t *                    buf_idle_ids,
++        SlotT *                      buf_idle_slots,
++        uint32_t *                   hit_bits,
++        int *                        s_warp,
++        int *                        s_scalars,
 +        const int64_t                n_elems,
 +        const int32_t                kv_size,
 +        const flat_kv_div_params     grp_div,
@@ -1173,10 +1362,6 @@ index 000000000..ce8c32849
 +        const int32_t                off_ring_cell,
 +        const int32_t                off_state,
 +        const int32_t                off_miss_cmds) {
-+    __shared__ uint32_t s_bits[FLAT_GEN_SMEM_WORDS];
-+    __shared__ int      s_warp[8];
-+    __shared__ int      s_scalars[8];
-+
 +    int32_t *       d_loc       = pool_meta;
 +    int32_t *       d_lru_ids   = pool_meta + off_lru_ids;
 +    int32_t *       d_lru_slots = pool_meta + off_lru_slots;
@@ -1184,28 +1369,19 @@ index 000000000..ce8c32849
 +    int32_t *       d_state     = pool_meta + off_state;
 +    int32_t *       d_miss_cmds = pool_meta + off_miss_cmds;
 +
-+    const int32_t n_bit_words   = (max_groups + 31) >> 5;
-+    const int32_t n_hit_words   = (cap + 31) >> 5;
-+    const bool    use_smem_bits = (n_bit_words <= FLAT_GEN_SMEM_WORDS);
-+    uint32_t *    cold_bits     = use_smem_bits ? s_bits : reinterpret_cast<uint32_t *>(scratch);
-+    int32_t *     g_cold        = scratch + n_bit_words;
-+    int32_t *     g_cold_slot   = g_cold + cap;
-+    int32_t *     g_idle_ids    = g_cold_slot + cap;
-+    int32_t *     g_idle_slots  = g_idle_ids + cap;
-+    uint32_t *    g_hit_bits    = reinterpret_cast<uint32_t *>(g_idle_slots + cap);
-+
 +    const int     tid           = threadIdx.x;
 +    const int32_t resident_rows = sink_tokens + local_ring_tokens;
++    const int32_t n_bit_words   = (max_groups + 31) >> 5;
++    const int32_t n_hit_words   = (cap + 31) >> 5;
++    const SlotT   SLOT_MISS     = (sizeof(SlotT) == 2) ? static_cast<SlotT>(0xFFFFu) : static_cast<SlotT>(-1);
 +
-+    flat_init_update_bitsets(d_state, cold_bits, g_hit_bits, s_scalars, n_bit_words, n_hit_words, tid);
++    flat_init_update_bitsets(d_state, cold_bits, hit_bits, s_scalars, n_bit_words, n_hit_words, tid);
 +
-+    // 1. Warp-deduped cold-group bitset mark (SMEM for <=512K ctx, global for >512K)
 +    flat_mark_cold_bits(sel_rows, d_ring_cell, cold_bits, n_elems, kv_size, sink_tokens, grp_div, ring_div, tid);
 +    __syncthreads();
 +
-+    // 2. Chunked exact ascending parallel compaction of cold_bits -> g_cold[0..n_cold-1]
 +    constexpr int WCHUNK = 16;
-+    constexpr int WSTEP  = 256 * WCHUNK; // 4096 words/pass (1 pass for 512K!)
++    constexpr int WSTEP  = 256 * WCHUNK;
 +    int32_t n_cold = 0;
 +    for (int32_t wb = 0; wb < n_bit_words; wb += WSTEP) {
 +        const int32_t wbase = wb + tid * WCHUNK;
@@ -1229,7 +1405,7 @@ index 000000000..ce8c32849
 +                while (wv) {
 +                    const int b = __ffs(wv) - 1;
 +                    if (out < cap) {
-+                        g_cold[out] = g_base + b;
++                        buf_cold[out] = g_base + b;
 +                    }
 +                    ++out;
 +                    wv &= (wv - 1u);
@@ -1246,21 +1422,20 @@ index 000000000..ce8c32849
 +
 +    const int32_t fill = s_scalars[0];
 +
-+    // 3. Parallel loc[g] lookup & 32-bit atomicOr hit_bits mark
 +    for (int32_t i = tid; i < n_cold; i += 256) {
-+        const int32_t slot = d_loc[g_cold[i]];
++        const int32_t slot = d_loc[buf_cold[i]];
 +        if (slot >= 0) {
-+            atomicOr(&g_hit_bits[static_cast<uint32_t>(slot) >> 5], 1u << (static_cast<uint32_t>(slot) & 31u));
-+            g_cold_slot[i] = slot;
++            atomicOr(&hit_bits[static_cast<uint32_t>(slot) >> 5], 1u << (static_cast<uint32_t>(slot) & 31u));
++            buf_cold_slot[i] = static_cast<SlotT>(slot);
 +        } else {
-+            g_cold_slot[i] = -1;
++            buf_cold_slot[i] = SLOT_MISS;
 +        }
 +    }
 +    __syncthreads();
 +
-+    // 4. Chunked exact FIFO parallel compaction of idle entries (32 items/thread per pass)
++    // Note: buf_idle_slots may alias cold_bits (in dynamic-SMEM arena); cold_bits is dead after step 2.
 +    constexpr int ICHUNK = 32;
-+    constexpr int ISTEP  = 256 * ICHUNK; // 8192 entries/pass (1 pass for 224 MiB / 7057 slots!)
++    constexpr int ISTEP  = 256 * ICHUNK;
 +    int32_t keep = 0;
 +    for (int32_t ib = 0; ib < fill; ib += ISTEP) {
 +        const int32_t base = ib + tid * ICHUNK;
@@ -1270,7 +1445,7 @@ index 000000000..ce8c32849
 +            const int32_t idx = base + c;
 +            if (idx < fill) {
 +                const uint32_t s = static_cast<uint32_t>(d_lru_slots[idx]);
-+                if (((g_hit_bits[s >> 5] >> (s & 31u)) & 1u) == 0u) {
++                if (((hit_bits[s >> 5] >> (s & 31u)) & 1u) == 0u) {
 +                    mask |= (1u << c);
 +                    ++cnt;
 +                }
@@ -1284,8 +1459,8 @@ index 000000000..ce8c32849
 +            while (m) {
 +                const int c = __ffs(m) - 1;
 +                const int32_t idx = base + c;
-+                g_idle_ids[out]   = d_lru_ids[idx];
-+                g_idle_slots[out] = d_lru_slots[idx];
++                buf_idle_ids[out]   = d_lru_ids[idx];
++                buf_idle_slots[out] = static_cast<SlotT>(d_lru_slots[idx]);
 +                ++out;
 +                m &= (m - 1u);
 +            }
@@ -1302,9 +1477,8 @@ index 000000000..ce8c32849
 +    const int32_t fresh_avail = s_scalars[6];
 +    const int32_t new_fill    = s_scalars[7];
 +
-+    // 5. Parallel evict clear + chunked exact miss assignment
 +    for (int32_t j = tid; j < n_evict; j += 256) {
-+        d_loc[g_idle_ids[j]] = -1;
++        d_loc[buf_idle_ids[j]] = -1;
 +    }
 +    __syncthreads();
 +
@@ -1315,7 +1489,7 @@ index 000000000..ce8c32849
 +        int cnt = 0;
 +        for (int c = 0; c < ICHUNK; ++c) {
 +            const int32_t idx = base + c;
-+            if (idx < n_cold && g_cold_slot[idx] < 0) {
++            if (idx < n_cold && buf_cold_slot[idx] == SLOT_MISS) {
 +                mask |= (1u << c);
 +                ++cnt;
 +            }
@@ -1328,9 +1502,9 @@ index 000000000..ce8c32849
 +            while (m) {
 +                const int c = __ffs(m) - 1;
 +                const int32_t idx = base + c;
-+                const int32_t g   = g_cold[idx];
-+                const int32_t dst_slot = (r < fresh_avail) ? (fill + r) : g_idle_slots[r - fresh_avail];
-+                g_cold_slot[idx]       = dst_slot;
++                const int32_t g   = buf_cold[idx];
++                const int32_t dst_slot = (r < fresh_avail) ? (fill + r) : static_cast<int32_t>(buf_idle_slots[r - fresh_avail]);
++                buf_cold_slot[idx]     = static_cast<SlotT>(dst_slot);
 +                d_loc[g]               = dst_slot;
 +                d_miss_cmds[2 * r + 0] = g;
 +                d_miss_cmds[2 * r + 1] = dst_slot;
@@ -1342,27 +1516,109 @@ index 000000000..ce8c32849
 +        __syncthreads();
 +    }
 +
-+    // 6. Coalesced parallel write of updated LRU queue
 +    for (int32_t i = tid; i < new_fill; i += 256) {
 +        if (i < old) {
-+            d_lru_ids[i]   = g_idle_ids[n_evict + i];
-+            d_lru_slots[i] = g_idle_slots[n_evict + i];
++            d_lru_ids[i]   = buf_idle_ids[n_evict + i];
++            d_lru_slots[i] = static_cast<int32_t>(buf_idle_slots[n_evict + i]);
 +        } else {
 +            const int32_t ci = i - old;
-+            d_lru_ids[i]   = g_cold[ci];
-+            d_lru_slots[i] = g_cold_slot[ci];
++            d_lru_ids[i]   = buf_cold[ci];
++            d_lru_slots[i] = static_cast<int32_t>(buf_cold_slot[ci]);
 +        }
 +    }
 +
-+    // 7. Map sel_rows -> mapped_rows and update stats
 +    flat_map_rows_and_stats(
 +        sel_rows, mapped_rows, d_loc, d_ring_cell, d_state,
 +        n_elems, kv_size, sink_tokens, resident_rows, cap,
 +        new_fill, n_miss, n_evict, n_cold, grp_div, ring_div, tid);
 +}
 +
++// Dynamic-SMEM arena kernel for sm_70..sm_120a (0 global scratch traffic when smem_bytes <= dev_optin_smem).
++// Fits 512K ctx (cap=7057) in 85.8 KiB on sm_70/80/86/89/90/100a/120a; up to 1M ctx on sm_80/90/100a.
++static __global__ void flat_kv_pool_update_general_smem_kernel(
++        const int32_t * __restrict__ sel_rows,
++        int32_t * __restrict__       mapped_rows,
++        int32_t * __restrict__       pool_meta,
++        int32_t * __restrict__       d_overflow,
++        const int64_t                n_elems,
++        const int32_t                kv_size,
++        const flat_kv_div_params     grp_div,
++        const int32_t                sink_tokens,
++        const int32_t                local_ring_tokens,
++        const flat_kv_div_params     ring_div,
++        const int32_t                cap,
++        const int32_t                max_groups,
++        const int32_t                off_lru_ids,
++        const int32_t                off_lru_slots,
++        const int32_t                off_ring_cell,
++        const int32_t                off_state,
++        const int32_t                off_miss_cmds) {
++#if FLAT_HAS_DYNAMIC_SMEM_GEN
++    extern __shared__ __align__(16) uint8_t dyn_smem[];
++    __shared__ int s_warp[8];
++    __shared__ int s_scalars[8];
++
++    const flat_gen_smem_layout l = flat_make_gen_smem_layout(max_groups, cap);
++    uint32_t * cold_bits      = reinterpret_cast<uint32_t *>(dyn_smem + l.off_cold_or_idle_slots);
++    uint16_t * buf_idle_slots = reinterpret_cast<uint16_t *>(dyn_smem + l.off_cold_or_idle_slots);
++    int32_t *  buf_cold       = reinterpret_cast<int32_t *>(dyn_smem + l.off_cold);
++    int32_t *  buf_idle_ids   = reinterpret_cast<int32_t *>(dyn_smem + l.off_idle_ids);
++    uint16_t * buf_cold_slot  = reinterpret_cast<uint16_t *>(dyn_smem + l.off_cold_slot);
++    uint32_t * hit_bits       = reinterpret_cast<uint32_t *>(dyn_smem + l.off_hit_bits);
++
++    flat_general_update_body<uint16_t>(
++        sel_rows, mapped_rows, pool_meta, d_overflow,
++        cold_bits, buf_cold, buf_cold_slot, buf_idle_ids, buf_idle_slots, hit_bits,
++        s_warp, s_scalars,
++        n_elems, kv_size, grp_div, sink_tokens, local_ring_tokens, ring_div,
++        cap, max_groups, off_lru_ids, off_lru_slots, off_ring_cell, off_state, off_miss_cmds);
++#endif
++}
++
++// Static-SMEM + global-scratch fallback for sm_61 (48 KiB cap), sm_75 (>64 KiB cap), or >opt-in SMEM / cap > 65535.
++// Uses per-rung static bitset: 16 KiB (512K ctx) on sm_61/70/75/86/89/120a, 32 KiB (1M ctx) on sm_80/87/90/100a.
++static __global__ void flat_kv_pool_update_general_kernel(
++        const int32_t * __restrict__ sel_rows,
++        int32_t * __restrict__       mapped_rows,
++        int32_t * __restrict__       pool_meta,
++        int32_t * __restrict__       scratch, // [n_bit_words + 5*cap]
++        int32_t * __restrict__       d_overflow,
++        const int64_t                n_elems,
++        const int32_t                kv_size,
++        const flat_kv_div_params     grp_div,
++        const int32_t                sink_tokens,
++        const int32_t                local_ring_tokens,
++        const flat_kv_div_params     ring_div,
++        const int32_t                cap,
++        const int32_t                max_groups,
++        const int32_t                off_lru_ids,
++        const int32_t                off_lru_slots,
++        const int32_t                off_ring_cell,
++        const int32_t                off_state,
++        const int32_t                off_miss_cmds) {
++    __shared__ uint32_t s_bits[FLAT_GEN_SMEM_WORDS];
++    __shared__ int      s_warp[8];
++    __shared__ int      s_scalars[8];
++
++    const int32_t n_bit_words   = (max_groups + 31) >> 5;
++    const bool    use_smem_bits = (n_bit_words <= FLAT_GEN_SMEM_WORDS);
++    uint32_t *    cold_bits     = use_smem_bits ? s_bits : reinterpret_cast<uint32_t *>(scratch);
++    int32_t *     g_cold        = scratch + n_bit_words;
++    int32_t *     g_cold_slot   = g_cold + cap;
++    int32_t *     g_idle_ids    = g_cold_slot + cap;
++    int32_t *     g_idle_slots  = g_idle_ids + cap;
++    uint32_t *    g_hit_bits    = reinterpret_cast<uint32_t *>(g_idle_slots + cap);
++
++    flat_general_update_body<int32_t>(
++        sel_rows, mapped_rows, pool_meta, d_overflow,
++        cold_bits, g_cold, g_cold_slot, g_idle_ids, g_idle_slots, g_hit_bits,
++        s_warp, s_scalars,
++        n_elems, kv_size, grp_div, sink_tokens, local_ring_tokens, ring_div,
++        cap, max_groups, off_lru_ids, off_lru_slots, off_ring_cell, off_state, off_miss_cmds);
++}
++
 +// ============================================================================
-+// 3. Warp-per-Row Coalesced Gather Kernels (Zero 64-bit div, Zero K/V straddle)
++// 3. Warp-per-Row Coalesced Gather Kernels (Per-rung L1::no_allocate / L2 / v8)
 +// ============================================================================
 +template <typename T>
 +__device__ __forceinline__ void flat_gather_row_body(
@@ -1404,18 +1660,40 @@ index 000000000..ce8c32849
 +        T *       pv_dst = pool_v + dst_row * v_units;
 +        const T * av_src = arch_v + src_row * v_units;
 +
-+        // Overlap PCIe reads for common <= 64-unit rows before issuing stores.
 +        if constexpr (sizeof(T) == 16) {
++#if FLAT_HAS_V8_256B
++            if ((((uintptr_t) pk_dst | (uintptr_t) pv_dst |
++                  (uintptr_t) ak_src | (uintptr_t) av_src) & 31u) == 0u &&
++                ((k_units | v_units) & 1u) == 0u) {
++                const uint32_t k8 = k_units >> 1;
++                const uint32_t v8 = v_units >> 1;
++                flat_u32x8 *       pk8 = reinterpret_cast<flat_u32x8 *>(pk_dst);
++                const flat_u32x8 * ak8 = reinterpret_cast<const flat_u32x8 *>(ak_src);
++                flat_u32x8 *       pv8 = reinterpret_cast<flat_u32x8 *>(pv_dst);
++                const flat_u32x8 * av8 = reinterpret_cast<const flat_u32x8 *>(av_src);
++                if (k8 <= 32u && v8 <= 32u) {
++                    flat_u32x8 kv = {}, vv = {};
++                    if (lane < k8) kv = flat_ld_host_v8(ak8 + lane);
++                    if (lane < v8) vv = flat_ld_host_v8(av8 + lane);
++                    if (lane < k8) pk8[lane] = kv;
++                    if (lane < v8) pv8[lane] = vv;
++                    continue;
++                }
++                for (uint32_t c = lane; c < k8; c += 32u) pk8[c] = flat_ld_host_v8(ak8 + c);
++                for (uint32_t c = lane; c < v8; c += 32u) pv8[c] = flat_ld_host_v8(av8 + c);
++                continue;
++            }
++#endif
 +            if (k_units <= 64u && v_units <= 32u) {
 +                uint4 k0 = {}, k1 = {}, v0 = {};
 +                if (lane < k_units) {
-+                    k0 = __ldcs(ak_src + lane);
++                    k0 = flat_ld_host_v4(ak_src + lane);
 +                }
 +                if (lane + 32u < k_units) {
-+                    k1 = __ldcs(ak_src + lane + 32u);
++                    k1 = flat_ld_host_v4(ak_src + lane + 32u);
 +                }
 +                if (lane < v_units) {
-+                    v0 = __ldcs(av_src + lane);
++                    v0 = flat_ld_host_v4(av_src + lane);
 +                }
 +                if (lane < k_units) {
 +                    pk_dst[lane] = k0;
@@ -1428,12 +1706,19 @@ index 000000000..ce8c32849
 +                }
 +                continue;
 +            }
-+        }
-+        for (uint32_t c = lane; c < k_units; c += 32u) {
-+            pk_dst[c] = ak_src[c];
-+        }
-+        for (uint32_t c = lane; c < v_units; c += 32u) {
-+            pv_dst[c] = av_src[c];
++            for (uint32_t c = lane; c < k_units; c += 32u) {
++                pk_dst[c] = flat_ld_host_v4(ak_src + c);
++            }
++            for (uint32_t c = lane; c < v_units; c += 32u) {
++                pv_dst[c] = flat_ld_host_v4(av_src + c);
++            }
++        } else {
++            for (uint32_t c = lane; c < k_units; c += 32u) {
++                pk_dst[c] = ak_src[c];
++            }
++            for (uint32_t c = lane; c < v_units; c += 32u) {
++                pv_dst[c] = av_src[c];
++            }
 +        }
 +    }
 +}
@@ -1476,6 +1761,52 @@ index 000000000..ce8c32849
 +        off_state, off_miss_cmds);
 +}
 +
++// Host helper: queries per-device CC major and max opt-in dynamic SMEM, caches attribute high-water mark.
++static inline bool flat_kv_try_config_gen_smem(
++        int32_t max_groups,
++        int32_t cap,
++        size_t * out_smem_bytes) {
++    if (cap <= 0 || cap > 65535 || max_groups <= 0) {
++        return false;
++    }
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
++        return false;
++    }
++    static std::mutex s_mu;
++    static int        s_cc_major[64]   = {};
++    static int        s_optin_smem[64] = {};
++    static size_t     s_configured[64] = {};
++    std::lock_guard<std::mutex> lock(s_mu);
++    if (s_cc_major[dev] == 0) {
++        int maj = 0, optin = 0;
++        cudaDeviceGetAttribute(&maj,   cudaDevAttrComputeCapabilityMajor,         dev);
++        cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin,   dev);
++        s_cc_major[dev]   = (maj > 0) ? maj : -1;
++        s_optin_smem[dev] = optin;
++    }
++    if (s_cc_major[dev] < 7 || s_optin_smem[dev] <= 0) {
++        return false;
++    }
++    const flat_gen_smem_layout l = flat_make_gen_smem_layout(max_groups, cap);
++    // Reserve 256 B headroom for static s_warp/s_scalars + CUDA runtime rounding.
++    if (l.total_bytes + 256u > static_cast<size_t>(s_optin_smem[dev])) {
++        return false;
++    }
++    if (l.total_bytes > s_configured[dev]) {
++        if (cudaFuncSetAttribute(
++                flat_kv_pool_update_general_smem_kernel,
++                cudaFuncAttributeMaxDynamicSharedMemorySize,
++                static_cast<int>(l.total_bytes)) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return false;
++        }
++        s_configured[dev] = l.total_bytes;
++    }
++    *out_smem_bytes = l.total_bytes;
++    return true;
++}
++
 +static void flat_kv_launch_update(
 +        ggml_backend_cuda_context &     ctx,
 +        const ggml_flat_kv_layer_desc & d,
@@ -1494,13 +1825,22 @@ index 000000000..ce8c32849
 +            d.cap, d.max_groups,
 +            d.off_lru_ids, d.off_lru_slots, d.off_ring_cell, d.off_state, d.off_miss_cmds);
 +    } else {
-+        const size_t n_words = size_t((d.max_groups + 31) >> 5) + 5u * size_t(d.cap);
-+        ggml_cuda_pool_alloc<int32_t> scratch(ctx.pool(), n_words);
-+        flat_kv_pool_update_general_kernel<<<1, 256, 0, stream>>>(
-+            sel_rows, mapped_rows, pool_meta, scratch.get(), d_overflow, n_elems,
-+            d.kv_size, grp_div, d.sink_tokens, d.local_ring_tokens, ring_div,
-+            d.cap, d.max_groups,
-+            d.off_lru_ids, d.off_lru_slots, d.off_ring_cell, d.off_state, d.off_miss_cmds);
++        size_t gen_smem = 0u;
++        if (flat_kv_try_config_gen_smem(d.max_groups, d.cap, &gen_smem)) {
++            flat_kv_pool_update_general_smem_kernel<<<1, 256, gen_smem, stream>>>(
++                sel_rows, mapped_rows, pool_meta, d_overflow, n_elems,
++                d.kv_size, grp_div, d.sink_tokens, d.local_ring_tokens, ring_div,
++                d.cap, d.max_groups,
++                d.off_lru_ids, d.off_lru_slots, d.off_ring_cell, d.off_state, d.off_miss_cmds);
++        } else {
++            const size_t n_words = size_t((d.max_groups + 31) >> 5) + 5u * size_t(d.cap);
++            ggml_cuda_pool_alloc<int32_t> scratch(ctx.pool(), n_words);
++            flat_kv_pool_update_general_kernel<<<1, 256, 0, stream>>>(
++                sel_rows, mapped_rows, pool_meta, scratch.get(), d_overflow, n_elems,
++                d.kv_size, grp_div, d.sink_tokens, d.local_ring_tokens, ring_div,
++                d.cap, d.max_groups,
++                d.off_lru_ids, d.off_lru_slots, d.off_ring_cell, d.off_state, d.off_miss_cmds);
++        }
 +    }
 +    CUDA_CHECK(cudaGetLastError());
 +}
