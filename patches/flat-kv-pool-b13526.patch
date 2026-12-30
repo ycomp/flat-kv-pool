@@ -485,10 +485,10 @@ index eccb836..80120b1 100644
  static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
 diff --git a/ggml/src/ggml-cuda/flat-kv-pool.cu b/ggml/src/ggml-cuda/flat-kv-pool.cu
 new file mode 100644
-index e69de29..e03e6be 100644
+index 000000000..ce8c32849
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/flat-kv-pool.cu
-@@ -0,0 +1,1087 @@
+@@ -0,0 +1,1272 @@
 +#include "flat-kv-pool.cuh"
 +#include "common-context.cuh"
 +#include "common-launch.cuh"
@@ -541,7 +541,69 @@ index e69de29..e03e6be 100644
 +// Copies n_tokens quantized K/V rows written into GPU resident pool_k/pool_v
 +// out to GPU-mapped pinned host arch_k/arch_v, updates ring_cell[], and keeps
 +// any already-cached cold pool slot coherent if an older cell was reused.
-+static __device__ __forceinline__ void copy_row_bytes(char * __restrict__ dst, const char * __restrict__ src, size_t nbytes, int lane, int stride) {
++struct flat_kv_div_params {
++    uint32_t d;
++    uint32_t mul;
++    uint32_t sh;
++};
++
++static inline flat_kv_div_params flat_kv_make_div(int32_t divisor) {
++    flat_kv_div_params p = { 1u, 0u, 0u };
++    if (divisor <= 1) {
++        return p;
++    }
++    const uint32_t d = static_cast<uint32_t>(divisor);
++    p.d = d;
++    if ((d & (d - 1u)) == 0u) {
++        uint32_t sh = 0u;
++        while (((d >> sh) & 1u) == 0u) {
++            ++sh;
++        }
++        p.mul = 0u;
++        p.sh  = sh;
++        return p;
++    }
++    uint32_t dm1 = d - 1u;
++    uint32_t l   = 0u;
++    while (dm1 != 0u) {
++        dm1 >>= 1u;
++        ++l;
++    }
++    const uint64_t num = (1ull << (31u + l)) + static_cast<uint64_t>(d) - 1ull;
++    p.mul = static_cast<uint32_t>(num / static_cast<uint64_t>(d));
++    p.sh  = l - 1u;
++    return p;
++}
++
++__device__ __forceinline__ void flat_divmod_pos(
++        uint32_t x,
++        const flat_kv_div_params & p,
++        uint32_t & q,
++        uint32_t & r) {
++    if (p.mul == 0u) {
++        q = x >> p.sh;
++        r = x & (p.d - 1u);
++    } else {
++        q = __umulhi(x, p.mul) >> p.sh;
++        r = x - q * p.d;
++    }
++}
++
++__device__ __forceinline__ uint32_t flat_mod_pos(uint32_t x, const flat_kv_div_params & p) {
++    uint32_t q = 0u, r = 0u;
++    flat_divmod_pos(x, p, q, r);
++    return r;
++}
++
++// ============================================================================
++// 1. ggml_internal_flat_kv_archive
++// ============================================================================
++static __device__ __forceinline__ void copy_row_bytes(
++        char * __restrict__       dst,
++        const char * __restrict__ src,
++        size_t                    nbytes,
++        int                       lane,
++        int                       stride) {
 +    if ((((uintptr_t) dst | (uintptr_t) src | nbytes) & 15) == 0) {
 +        uint4 *       d4 = reinterpret_cast<uint4 *>(dst);
 +        const uint4 * s4 = reinterpret_cast<const uint4 *>(src);
@@ -569,9 +631,10 @@ index e69de29..e03e6be 100644
 +        const size_t                 row_bytes_v,
 +        const int64_t                n_tokens,
 +        const int32_t                kv_size,
-+        const int32_t                group_size,
++        const flat_kv_div_params     grp_div,
 +        const int32_t                sink_tokens,
 +        const int32_t                local_ring_tokens,
++        const flat_kv_div_params     ring_div,
 +        const int32_t                stage_base,
 +        const int32_t                off_ring_cell) {
 +    const int64_t t = blockIdx.x;
@@ -585,11 +648,12 @@ index e69de29..e03e6be 100644
 +        return;
 +    }
 +
-+    const size_t stage_row = size_t(stage_base) + size_t(t);
-+    const char * src_k     = pool_k + stage_row * row_bytes_k;
-+    const char * src_v     = pool_v + stage_row * row_bytes_v;
-+    char *       dst_k     = arch_k + size_t(c) * row_bytes_k;
-+    char *       dst_v     = arch_v + size_t(c) * row_bytes_v;
++    const uint32_t cu        = static_cast<uint32_t>(c);
++    const size_t   stage_row = size_t(stage_base) + size_t(t);
++    const char *   src_k     = pool_k + stage_row * row_bytes_k;
++    const char *   src_v     = pool_v + stage_row * row_bytes_v;
++    char *         dst_k     = arch_k + size_t(cu) * row_bytes_k;
++    char *         dst_v     = arch_v + size_t(cu) * row_bytes_v;
 +
 +    // 1. Always write quantized bytes to pinned host archive (cells are distinct per ubatch)
 +    copy_row_bytes(dst_k, src_k, row_bytes_k, threadIdx.x, blockDim.x);
@@ -602,23 +666,26 @@ index e69de29..e03e6be 100644
 +    }
 +
 +    // 3. Maintain coherence if group g happens to be cached in the cold pool
-+    const int32_t g    = int32_t(c / group_size);
-+    const int32_t slot = pool_meta[g]; // loc[g]
++    uint32_t g = 0u, g_rem = 0u;
++    flat_divmod_pos(cu, grp_div, g, g_rem);
++    const int32_t slot = pool_meta[g];
 +    if (slot >= 0) {
-+        const size_t cold_row = size_t(sink_tokens + local_ring_tokens) + size_t(slot) * group_size + size_t(c % group_size);
++        const size_t cold_row = size_t(sink_tokens + local_ring_tokens) + size_t(slot) * grp_div.d + size_t(g_rem);
 +        copy_row_bytes(pool_k + cold_row * row_bytes_k, src_k, row_bytes_k, threadIdx.x, blockDim.x);
 +        copy_row_bytes(pool_v + cold_row * row_bytes_v, src_v, row_bytes_v, threadIdx.x, blockDim.x);
 +    }
 +
 +    if (threadIdx.x == 0) {
 +        if (ring_dst >= 0 && c >= sink_tokens) {
-+            pool_meta[off_ring_cell + int32_t(c % local_ring_tokens)] = int32_t(c);
++            const uint32_t r_idx = flat_mod_pos(cu, ring_div);
++            pool_meta[off_ring_cell + int32_t(r_idx)] = int32_t(cu);
 +        }
 +        if (t == 0 && dep_out != nullptr) {
 +            dep_out[0] = int32_t(n_tokens);
 +        }
 +    }
 +}
++
 +
 +bool ggml_cuda_internal_flat_kv_archive_supported(const ggml_tensor * op) {
 +    const ggml_flat_kv_layer_desc * d = flat_kv_get_desc(op);
@@ -656,7 +723,9 @@ index e69de29..e03e6be 100644
 +    GGML_ASSERT(n_tokens <= d->stage_size);
 +
 +    const dim3 grid(static_cast<unsigned int>(n_tokens), 1, 1);
-+    const dim3 block(64, 1, 1);
++    const dim3 block((d->row_bytes_k <= 1024u) ? 32u : 64u, 1, 1);
++    const flat_kv_div_params grp_div  = flat_kv_make_div(d->group_size);
++    const flat_kv_div_params ring_div = flat_kv_make_div(d->local_ring_tokens);
 +    flat_kv_archive_kernel<<<grid, block, 0, ctx.stream()>>>(
 +        static_cast<char *>(cpy_k->data),
 +        static_cast<char *>(cpy_v->data),
@@ -670,20 +739,23 @@ index e69de29..e03e6be 100644
 +        d->row_bytes_v,
 +        n_tokens,
 +        d->kv_size,
-+        d->group_size,
++        grp_div,
 +        d->sink_tokens,
 +        d->local_ring_tokens,
++        ring_div,
 +        d->stage_base,
 +        d->off_ring_cell);
 +    CUDA_CHECK(cudaGetLastError());
 +}
 +
 +// ============================================================================
-+// 2. Pool Update & Gather Kernels (SM 8.6 fast shared-memory path + general fallback)
++// 2. Shared Pool Update Helpers (Zero clones, Zero LDS.8/STS.8, Zero int div)
 +// ============================================================================
 +constexpr int FLAT_FAST_MAX_GROUPS = 65536;
 +constexpr int FLAT_FAST_BIT_WORDS  = FLAT_FAST_MAX_GROUPS / 32; // 2048
 +constexpr int FLAT_FAST_MAX_CAP    = 3584;                      // 256 * 14
++constexpr int FLAT_FAST_HIT_WORDS  = (FLAT_FAST_MAX_CAP + 31) / 32; // 112 (448 B vs 3584 B)
++constexpr int FLAT_GEN_SMEM_WORDS  = 4096;                      // 16 KiB covers up to 512K ctx (131072 groups)
 +
 +__device__ __forceinline__ int flat_warp_scan_inc(int v, int lane) {
 +#pragma unroll
@@ -717,9 +789,168 @@ index e69de29..e03e6be 100644
 +    return warp_off + (inc - val);
 +}
 +
-+// Fast SM 8.6 static shared-memory pool update kernel (~45.6 KiB smem < 48 KiB).
-+// Handles arbitrary n_elems (single-token decode, DFlash2 n=3..6, prefill group slice)
-+// whenever max_groups <= 65536 and cap <= 3584.
++// Warp-coalesced cold-group bitset marking:
++// consecutive lanes holding the same group (typical for group_size=4) collapse to one atomicOr.
++__device__ __forceinline__ void flat_mark_cold_bits(
++        const int32_t * __restrict__ sel_rows,
++        const int32_t * __restrict__ d_ring_cell,
++        uint32_t * __restrict__      cold_bits,
++        int64_t                      n_elems,
++        int32_t                      kv_size,
++        int32_t                      sink_tokens,
++        const flat_kv_div_params &   grp_div,
++        const flat_kv_div_params &   ring_div,
++        int                          tid) {
++    const int     lane    = tid & 31;
++    const int64_t n_round = (n_elems + 255ll) & ~255ll;
++    for (int64_t e = tid; e < n_round; e += 256) {
++        int32_t g = -1;
++        if (e < n_elems) {
++            const int32_t c = sel_rows[e];
++            if (c >= sink_tokens && c < kv_size) {
++                const uint32_t cu    = static_cast<uint32_t>(c);
++                const uint32_t r_idx = flat_mod_pos(cu, ring_div);
++                if (d_ring_cell[r_idx] != c) {
++                    uint32_t gq = 0u, gr = 0u;
++                    flat_divmod_pos(cu, grp_div, gq, gr);
++                    g = static_cast<int32_t>(gq);
++                }
++            }
++        }
++        const int32_t prev_g = __shfl_up_sync(0xffffffffu, g, 1);
++        if (g >= 0 && (lane == 0 || g != prev_g)) {
++            atomicOr(&cold_bits[static_cast<uint32_t>(g) >> 5], 1u << (static_cast<uint32_t>(g) & 31u));
++        }
++    }
++}
++
++__device__ __forceinline__ bool flat_handle_cold_overflow(
++        int32_t * __restrict__ d_state,
++        int32_t * __restrict__ d_overflow,
++        int32_t                n_cold,
++        int32_t                cap,
++        int                    tid) {
++    if (n_cold > cap) {
++        if (tid == 0) {
++            d_state[GGML_FLAT_KV_ST_MISS_COUNT]  = 0;
++            d_state[GGML_FLAT_KV_ST_EVICT_COUNT] = 0;
++            d_state[GGML_FLAT_KV_ST_N_COLD]      = n_cold;
++            if (d_overflow != nullptr) {
++                *d_overflow = 1;
++            } else {
++                d_state[GGML_FLAT_KV_ST_ERROR_FLAG] = 1;
++                __threadfence();
++                __trap();
++            }
++        }
++        return true;
++    }
++    if (d_overflow != nullptr && tid == 0) {
++        *d_overflow = 0;
++    }
++    return false;
++}
++
++__device__ __forceinline__ void flat_map_rows_and_stats(
++        const int32_t * __restrict__ sel_rows,
++        int32_t * __restrict__       mapped_rows,
++        const int32_t * __restrict__ d_loc,
++        const int32_t * __restrict__ d_ring_cell,
++        int32_t * __restrict__       d_state,
++        int64_t                      n_elems,
++        int32_t                      kv_size,
++        int32_t                      sink_tokens,
++        int32_t                      resident_rows,
++        int32_t                      cap,
++        int32_t                      new_fill,
++        int32_t                      n_miss,
++        int32_t                      n_evict,
++        int32_t                      n_cold,
++        const flat_kv_div_params &   grp_div,
++        const flat_kv_div_params &   ring_div,
++        int                          tid) {
++    for (int64_t e = tid; e < n_elems; e += 256) {
++        const int32_t c = sel_rows[e];
++        if (c < 0 || c >= kv_size) {
++            mapped_rows[e] = -1;
++        } else if (c < sink_tokens) {
++            mapped_rows[e] = c;
++        } else {
++            const uint32_t cu    = static_cast<uint32_t>(c);
++            const uint32_t r_idx = flat_mod_pos(cu, ring_div);
++            if (d_ring_cell[r_idx] == c) {
++                mapped_rows[e] = sink_tokens + static_cast<int32_t>(r_idx);
++            } else {
++                uint32_t gq = 0u, gr = 0u;
++                flat_divmod_pos(cu, grp_div, gq, gr);
++                const int32_t s = d_loc[gq];
++                mapped_rows[e] = (s >= 0) ? (resident_rows + s * static_cast<int32_t>(grp_div.d) + static_cast<int32_t>(gr)) : -1;
++            }
++        }
++    }
++
++    if (tid == 0) {
++        d_state[GGML_FLAT_KV_ST_FILL]        = new_fill;
++        d_state[GGML_FLAT_KV_ST_MISS_COUNT]  = n_miss;
++        d_state[GGML_FLAT_KV_ST_EVICT_COUNT] = n_evict;
++        d_state[GGML_FLAT_KV_ST_N_COLD]      = n_cold;
++
++        uint64_t tm = (uint64_t(uint32_t(d_state[GGML_FLAT_KV_ST_TOTAL_MISSES_HI])) << 32) |
++                       uint64_t(uint32_t(d_state[GGML_FLAT_KV_ST_TOTAL_MISSES_LO]));
++        tm += uint64_t(n_miss);
++        d_state[GGML_FLAT_KV_ST_TOTAL_MISSES_LO] = int32_t(tm & 0xFFFFFFFFu);
++        d_state[GGML_FLAT_KV_ST_TOTAL_MISSES_HI] = int32_t(tm >> 32);
++
++        uint64_t te = (uint64_t(uint32_t(d_state[GGML_FLAT_KV_ST_TOTAL_EVICTS_HI])) << 32) |
++                       uint64_t(uint32_t(d_state[GGML_FLAT_KV_ST_TOTAL_EVICTS_LO]));
++        te += uint64_t(n_evict);
++        d_state[GGML_FLAT_KV_ST_TOTAL_EVICTS_LO] = int32_t(te & 0xFFFFFFFFu);
++        d_state[GGML_FLAT_KV_ST_TOTAL_EVICTS_HI] = int32_t(te >> 32);
++
++        if (new_fill > cap) {
++            d_state[GGML_FLAT_KV_ST_ERROR_FLAG] = 1;
++        }
++    }
++}
++
++__device__ __forceinline__ void flat_init_update_bitsets(
++        int32_t * __restrict__  d_state,
++        uint32_t * __restrict__ cold_bits,
++        uint32_t * __restrict__ hit_bits,
++        int * __restrict__      s_scalars,
++        int32_t                 n_bit_words,
++        int32_t                 n_hit_words,
++        int                     tid) {
++    if (tid == 0) {
++        s_scalars[0] = d_state[GGML_FLAT_KV_ST_FILL];
++    }
++    for (int32_t w = tid; w < n_bit_words; w += 256) {
++        cold_bits[w] = 0u;
++    }
++    for (int32_t w = tid; w < n_hit_words; w += 256) {
++        hit_bits[w] = 0u;
++    }
++    __syncthreads();
++}
++
++__device__ __forceinline__ void flat_compute_lru_scalars(
++        int cap, int fill, int n_cold, int keep, int * s_scalars, int tid) {
++    if (tid == 0) {
++        const int room        = cap - n_cold;
++        const int old         = (keep < room) ? keep : room;
++        const int n_evict     = keep - old;
++        const int fresh_avail = cap - fill;
++        const int new_fill    = old + n_cold;
++        s_scalars[3] = keep;
++        s_scalars[4] = old;
++        s_scalars[5] = n_evict;
++        s_scalars[6] = fresh_avail;
++        s_scalars[7] = new_fill;
++    }
++}
++
++// Fast static shared-memory pool update kernel (~43.5 KiB smem, 0 LDS.8/STS.8).
++// Handles arbitrary n_elems whenever max_groups <= 65536 and cap <= 3584.
 +static __global__ void flat_kv_pool_update_fast_kernel(
 +        const int32_t * __restrict__ sel_rows,
 +        int32_t * __restrict__       mapped_rows,
@@ -727,9 +958,10 @@ index e69de29..e03e6be 100644
 +        int32_t * __restrict__       d_overflow,
 +        const int64_t                n_elems,
 +        const int32_t                kv_size,
-+        const int32_t                group_size,
++        const flat_kv_div_params     grp_div,
 +        const int32_t                sink_tokens,
 +        const int32_t                local_ring_tokens,
++        const flat_kv_div_params     ring_div,
 +        const int32_t                cap,
 +        const int32_t                max_groups,
 +        const int32_t                off_lru_ids,
@@ -741,7 +973,7 @@ index e69de29..e03e6be 100644
 +    __shared__ uint16_t s_cold_slot[FLAT_FAST_MAX_CAP];
 +    __shared__ uint16_t s_lru_ids[FLAT_FAST_MAX_CAP];
 +    __shared__ uint16_t s_lru_slots[FLAT_FAST_MAX_CAP];
-+    __shared__ uint8_t  s_hit_slot[FLAT_FAST_MAX_CAP];
++    __shared__ uint32_t s_hit_bits[FLAT_FAST_HIT_WORDS];
 +    __shared__ union {
 +        uint32_t cold_bits[FLAT_FAST_BIT_WORDS];
 +        struct {
@@ -750,7 +982,7 @@ index e69de29..e03e6be 100644
 +        } idle;
 +    } u;
 +    __shared__ int s_warp[8];
-+    __shared__ int s_scalars[8]; // 0:fill, 1:n_cold, 2:n_miss, 3:keep, 4:old, 5:n_evict, 6:fresh_avail, 7:new_fill
++    __shared__ int s_scalars[8];
 +
 +    int32_t *       d_loc       = pool_meta;
 +    int32_t *       d_lru_ids   = pool_meta + off_lru_ids;
@@ -759,44 +991,18 @@ index e69de29..e03e6be 100644
 +    int32_t *       d_state     = pool_meta + off_state;
 +    int32_t *       d_miss_cmds = pool_meta + off_miss_cmds;
 +
-+    const int     tid           = threadIdx.x; // 0..255
++    const int     tid           = threadIdx.x;
 +    const int32_t resident_rows = sink_tokens + local_ring_tokens;
 +    const int     n_bit_words   = (max_groups + 31) >> 5;
++    const int     n_hit_words   = (cap + 31) >> 5;
 +
-+    if (tid == 0) {
-+        s_scalars[0] = d_state[GGML_FLAT_KV_ST_FILL];
-+    }
++    // 1. Clear bitsets in shared memory, scan sel_rows with warp-deduped atomicOr
++    flat_init_update_bitsets(d_state, u.cold_bits, s_hit_bits, s_scalars, n_bit_words, n_hit_words, tid);
 +
-+    // 1. Clear bitset in shared memory, scan sel_rows, set bit for every cold group
-+    for (int w = tid; w < n_bit_words; w += 256) {
-+        u.cold_bits[w] = 0u;
-+    }
-+    for (int i = tid; i < cap; i += 256) {
-+        s_hit_slot[i] = 0;
-+    }
-+    __syncthreads();
-+
-+    const int fill = s_scalars[0];
-+    for (int i = tid; i < fill; i += 256) {
-+        s_lru_ids[i]   = uint16_t(d_lru_ids[i]);
-+        s_lru_slots[i] = uint16_t(d_lru_slots[i]);
-+    }
-+
-+    for (int64_t e = tid; e < n_elems; e += 256) {
-+        const int32_t c = sel_rows[e];
-+        if (c < 0 || c >= kv_size || c < sink_tokens) {
-+            continue;
-+        }
-+        if (d_ring_cell[c % local_ring_tokens] == c) {
-+            continue;
-+        }
-+        const int32_t g = c / group_size;
-+        atomicOr(&u.cold_bits[g >> 5], 1u << (g & 31));
-+    }
++    flat_mark_cold_bits(sel_rows, d_ring_cell, u.cold_bits, n_elems, kv_size, sink_tokens, grp_div, ring_div, tid);
 +    __syncthreads();
 +
 +    // 2. Compact u.cold_bits in ascending order into s_cold[0..n_cold-1]
-+    // 256 threads x 8 contiguous words = 2048 words (65536 groups)
 +    constexpr int WCHUNK = 8;
 +    const int wbase = tid * WCHUNK;
 +    uint32_t local_words[WCHUNK];
@@ -815,30 +1021,9 @@ index e69de29..e03e6be 100644
 +    }
 +    __syncthreads();
 +
-+    if (n_cold > cap) {
-+        if (d_overflow != nullptr) {
-+            // Try-batch overflow: leave pool_meta LRU state & ERROR_FLAG untouched so caller can halve batch size.
-+            if (tid == 0) {
-+                d_state[GGML_FLAT_KV_ST_MISS_COUNT]  = 0;
-+                d_state[GGML_FLAT_KV_ST_EVICT_COUNT] = 0;
-+                d_state[GGML_FLAT_KV_ST_N_COLD]      = n_cold;
-+                *d_overflow = 1;
-+            }
-+            return;
-+        }
-+        // Non-try capacity overflow: never silently drop history; record error and trap.
-+        if (tid == 0) {
-+            d_state[GGML_FLAT_KV_ST_MISS_COUNT]  = 0;
-+            d_state[GGML_FLAT_KV_ST_EVICT_COUNT] = 0;
-+            d_state[GGML_FLAT_KV_ST_N_COLD]      = n_cold;
-+            d_state[GGML_FLAT_KV_ST_ERROR_FLAG]  = 1;
-+            __threadfence();
-+            __trap();
-+        }
++    // Overflow check BEFORE reading d_lru_ids/d_lru_slots from global memory
++    if (flat_handle_cold_overflow(d_state, d_overflow, n_cold, cap, tid)) {
 +        return;
-+    }
-+    if (d_overflow != nullptr && tid == 0) {
-+        *d_overflow = 0;
 +    }
 +
 +    if (bit_cnt > 0) {
@@ -854,23 +1039,26 @@ index e69de29..e03e6be 100644
 +            }
 +        }
 +    }
++    const int fill = s_scalars[0];
++    for (int i = tid; i < fill; i += 256) {
++        s_lru_ids[i]   = uint16_t(d_lru_ids[i]);
++        s_lru_slots[i] = uint16_t(d_lru_slots[i]);
++    }
 +    __syncthreads();
-+    // u.cold_bits is now dead; u.idle.ids / u.idle.slots may be used below.
 +
-+    // 3. Lookup loc[g] for sorted s_cold[0..n_cold-1], mark s_hit_slot
++    // 3. Lookup loc[g] for sorted s_cold[0..n_cold-1], mark s_hit_bits (32-bit atomicOr, 0 STS.8)
 +    for (int i = tid; i < n_cold; i += 256) {
 +        const int32_t slot = d_loc[s_cold[i]];
 +        if (slot >= 0) {
-+            s_hit_slot[slot] = 1;
-+            s_cold_slot[i]   = uint16_t(slot);
++            atomicOr(&s_hit_bits[static_cast<uint32_t>(slot) >> 5], 1u << (static_cast<uint32_t>(slot) & 31u));
++            s_cold_slot[i] = uint16_t(slot);
 +        } else {
-+            s_cold_slot[i]   = 0xFFFFu;
++            s_cold_slot[i] = 0xFFFFu;
 +        }
 +    }
 +    __syncthreads();
 +
 +    // 4. Parallel stream compaction of idle entries in s_lru_ids[0..fill-1]
-+    // 256 threads x 14 contiguous elements = 3584 >= cap
 +    constexpr int CHUNK = 14;
 +    const int base = tid * CHUNK;
 +    int idle_cnt = 0;
@@ -878,9 +1066,12 @@ index e69de29..e03e6be 100644
 +#pragma unroll
 +    for (int c = 0; c < CHUNK; ++c) {
 +        const int idx = base + c;
-+        if (idx < fill && !s_hit_slot[s_lru_slots[idx]]) {
-+            idle_mask |= uint16_t(1u << c);
-+            ++idle_cnt;
++        if (idx < fill) {
++            const uint32_t s = s_lru_slots[idx];
++            if (((s_hit_bits[s >> 5] >> (s & 31u)) & 1u) == 0u) {
++                idle_mask |= uint16_t(1u << c);
++                ++idle_cnt;
++            }
 +        }
 +    }
 +    int keep = 0;
@@ -897,18 +1088,7 @@ index e69de29..e03e6be 100644
 +            }
 +        }
 +    }
-+    if (tid == 0) {
-+        const int room        = cap - n_cold;
-+        const int old         = (keep < room) ? keep : room;
-+        const int n_evict     = keep - old;
-+        const int fresh_avail = cap - fill;
-+        const int new_fill    = old + n_cold;
-+        s_scalars[3] = keep;
-+        s_scalars[4] = old;
-+        s_scalars[5] = n_evict;
-+        s_scalars[6] = fresh_avail;
-+        s_scalars[7] = new_fill;
-+    }
++    flat_compute_lru_scalars(cap, fill, n_cold, keep, s_scalars, tid);
 +    __syncthreads();
 +
 +    const int old         = s_scalars[4];
@@ -964,47 +1144,16 @@ index e69de29..e03e6be 100644
 +        }
 +    }
 +
-+    // 7. Write mapped_rows[0..n_elems-1] for Flash Attention
-+    for (int64_t e = tid; e < n_elems; e += 256) {
-+        const int32_t c = sel_rows[e];
-+        if (c < 0 || c >= kv_size) {
-+            mapped_rows[e] = -1;
-+        } else if (c < sink_tokens) {
-+            mapped_rows[e] = c;
-+        } else if (d_ring_cell[c % local_ring_tokens] == c) {
-+            mapped_rows[e] = sink_tokens + (c % local_ring_tokens);
-+        } else {
-+            const int32_t g = c / group_size;
-+            const int32_t s = d_loc[g];
-+            mapped_rows[e] = (s >= 0) ? (resident_rows + s * group_size + (c % group_size)) : -1;
-+        }
-+    }
-+
-+    if (tid == 0) {
-+        d_state[GGML_FLAT_KV_ST_FILL]        = new_fill;
-+        d_state[GGML_FLAT_KV_ST_MISS_COUNT]  = n_miss;
-+        d_state[GGML_FLAT_KV_ST_EVICT_COUNT] = n_evict;
-+        d_state[GGML_FLAT_KV_ST_N_COLD]      = n_cold;
-+        uint64_t tm = (uint64_t(uint32_t(d_state[GGML_FLAT_KV_ST_TOTAL_MISSES_HI])) << 32) |
-+                       uint64_t(uint32_t(d_state[GGML_FLAT_KV_ST_TOTAL_MISSES_LO]));
-+        tm += uint64_t(n_miss);
-+        d_state[GGML_FLAT_KV_ST_TOTAL_MISSES_LO] = int32_t(tm & 0xFFFFFFFFu);
-+        d_state[GGML_FLAT_KV_ST_TOTAL_MISSES_HI] = int32_t(tm >> 32);
-+
-+        uint64_t te = (uint64_t(uint32_t(d_state[GGML_FLAT_KV_ST_TOTAL_EVICTS_HI])) << 32) |
-+                       uint64_t(uint32_t(d_state[GGML_FLAT_KV_ST_TOTAL_EVICTS_LO]));
-+        te += uint64_t(n_evict);
-+        d_state[GGML_FLAT_KV_ST_TOTAL_EVICTS_LO] = int32_t(te & 0xFFFFFFFFu);
-+        d_state[GGML_FLAT_KV_ST_TOTAL_EVICTS_HI] = int32_t(te >> 32);
-+
-+        if (n_miss != (fresh_avail < n_miss ? fresh_avail + n_evict : n_miss) || new_fill > cap) {
-+            d_state[GGML_FLAT_KV_ST_ERROR_FLAG] = 1;
-+        }
-+    }
++    // 7. Map sel_rows -> mapped_rows and update stats
++    flat_map_rows_and_stats(
++        sel_rows, mapped_rows, d_loc, d_ring_cell, d_state,
++        n_elems, kv_size, sink_tokens, resident_rows, cap,
++        new_fill, n_miss, n_evict, n_cold, grp_div, ring_div, tid);
 +}
 +
-+// General fallback kernel when cap > 3584 or max_groups > 65536 (uses device scratch buffer).
-+// Runs in a single block of 256 threads with exact same semantics.
++// Fully 256-thread parallel general kernel for arbitrary max_groups (>65536 / 512K+)
++// and arbitrary cap (>3584). Uses 16 KiB SMEM cold bitset fast-path when n_bit_words <= 4096
++// (covers up to 512K ctx = 131072 groups) and exact chunked parallel scans for any cap.
 +static __global__ void flat_kv_pool_update_general_kernel(
 +        const int32_t * __restrict__ sel_rows,
 +        int32_t * __restrict__       mapped_rows,
@@ -1013,9 +1162,10 @@ index e69de29..e03e6be 100644
 +        int32_t * __restrict__       d_overflow,
 +        const int64_t                n_elems,
 +        const int32_t                kv_size,
-+        const int32_t                group_size,
++        const flat_kv_div_params     grp_div,
 +        const int32_t                sink_tokens,
 +        const int32_t                local_ring_tokens,
++        const flat_kv_div_params     ring_div,
 +        const int32_t                cap,
 +        const int32_t                max_groups,
 +        const int32_t                off_lru_ids,
@@ -1023,6 +1173,10 @@ index e69de29..e03e6be 100644
 +        const int32_t                off_ring_cell,
 +        const int32_t                off_state,
 +        const int32_t                off_miss_cmds) {
++    __shared__ uint32_t s_bits[FLAT_GEN_SMEM_WORDS];
++    __shared__ int      s_warp[8];
++    __shared__ int      s_scalars[8];
++
 +    int32_t *       d_loc       = pool_meta;
 +    int32_t *       d_lru_ids   = pool_meta + off_lru_ids;
 +    int32_t *       d_lru_slots = pool_meta + off_lru_slots;
@@ -1031,174 +1185,196 @@ index e69de29..e03e6be 100644
 +    int32_t *       d_miss_cmds = pool_meta + off_miss_cmds;
 +
 +    const int32_t n_bit_words   = (max_groups + 31) >> 5;
-+    uint32_t *    g_bits        = reinterpret_cast<uint32_t *>(scratch);
++    const int32_t n_hit_words   = (cap + 31) >> 5;
++    const bool    use_smem_bits = (n_bit_words <= FLAT_GEN_SMEM_WORDS);
++    uint32_t *    cold_bits     = use_smem_bits ? s_bits : reinterpret_cast<uint32_t *>(scratch);
 +    int32_t *     g_cold        = scratch + n_bit_words;
 +    int32_t *     g_cold_slot   = g_cold + cap;
 +    int32_t *     g_idle_ids    = g_cold_slot + cap;
 +    int32_t *     g_idle_slots  = g_idle_ids + cap;
-+    int32_t *     g_hit_slot    = g_idle_slots + cap;
++    uint32_t *    g_hit_bits    = reinterpret_cast<uint32_t *>(g_idle_slots + cap);
 +
 +    const int     tid           = threadIdx.x;
 +    const int32_t resident_rows = sink_tokens + local_ring_tokens;
-+    __shared__ int s_try_overflow;
 +
-+    if (tid == 0) {
-+        s_try_overflow = 0;
-+    }
-+    for (int32_t w = tid; w < n_bit_words; w += 256) {
-+        g_bits[w] = 0u;
-+    }
-+    for (int32_t i = tid; i < cap; i += 256) {
-+        g_hit_slot[i] = 0;
-+    }
++    flat_init_update_bitsets(d_state, cold_bits, g_hit_bits, s_scalars, n_bit_words, n_hit_words, tid);
++
++    // 1. Warp-deduped cold-group bitset mark (SMEM for <=512K ctx, global for >512K)
++    flat_mark_cold_bits(sel_rows, d_ring_cell, cold_bits, n_elems, kv_size, sink_tokens, grp_div, ring_div, tid);
 +    __syncthreads();
 +
-+    for (int64_t e = tid; e < n_elems; e += 256) {
-+        const int32_t c = sel_rows[e];
-+        if (c < 0 || c >= kv_size || c < sink_tokens) {
-+            continue;
++    // 2. Chunked exact ascending parallel compaction of cold_bits -> g_cold[0..n_cold-1]
++    constexpr int WCHUNK = 16;
++    constexpr int WSTEP  = 256 * WCHUNK; // 4096 words/pass (1 pass for 512K!)
++    int32_t n_cold = 0;
++    for (int32_t wb = 0; wb < n_bit_words; wb += WSTEP) {
++        const int32_t wbase = wb + tid * WCHUNK;
++        uint32_t lw[WCHUNK];
++        int bc = 0;
++#pragma unroll
++        for (int k = 0; k < WCHUNK; ++k) {
++            const int32_t wi = wbase + k;
++            const uint32_t wv = (wi < n_bit_words) ? cold_bits[wi] : 0u;
++            lw[k] = wv;
++            bc += __popc(wv);
 +        }
-+        if (d_ring_cell[c % local_ring_tokens] == c) {
-+            continue;
++        int chunk_tot = 0;
++        const int off = flat_block_scan_exc_256(bc, tid, s_warp, &chunk_tot);
++        if (bc > 0) {
++            int out = n_cold + off;
++#pragma unroll
++            for (int k = 0; k < WCHUNK; ++k) {
++                uint32_t wv = lw[k];
++                const int32_t g_base = (wbase + k) << 5;
++                while (wv) {
++                    const int b = __ffs(wv) - 1;
++                    if (out < cap) {
++                        g_cold[out] = g_base + b;
++                    }
++                    ++out;
++                    wv &= (wv - 1u);
++                }
++            }
 +        }
-+        const int32_t g = c / group_size;
-+        atomicOr(&g_bits[g >> 5], 1u << (g & 31));
++        n_cold += chunk_tot;
++        __syncthreads();
 +    }
-+    __syncthreads();
 +
-+    if (tid == 0) {
-+        int32_t n_cold = 0;
-+        for (int32_t w = 0; w < n_bit_words; ++w) {
-+            uint32_t wv = g_bits[w];
-+            while (wv) {
-+                const int b = __ffs(wv) - 1;
-+                if (n_cold < cap) {
-+                    g_cold[n_cold] = (w << 5) + b;
-+                }
-+                ++n_cold;
-+                wv &= (wv - 1u);
-+            }
-+        }
-+        if (n_cold > cap) {
-+            d_state[GGML_FLAT_KV_ST_MISS_COUNT]  = 0;
-+            d_state[GGML_FLAT_KV_ST_EVICT_COUNT] = 0;
-+            d_state[GGML_FLAT_KV_ST_N_COLD]      = n_cold;
-+            if (d_overflow != nullptr) {
-+                *d_overflow = 1;
-+                s_try_overflow = 1;
-+            } else {
-+                d_state[GGML_FLAT_KV_ST_ERROR_FLAG] = 1;
-+                __threadfence();
-+                __trap();
-+            }
-+        } else {
-+            if (d_overflow != nullptr) {
-+                *d_overflow = 0;
-+            }
-+            const int32_t fill = d_state[GGML_FLAT_KV_ST_FILL];
-+            int32_t n_miss = 0;
-+            for (int32_t i = 0; i < n_cold; ++i) {
-+                const int32_t s = d_loc[g_cold[i]];
-+                if (s >= 0) {
-+                    g_hit_slot[s] = 1;
-+                    g_cold_slot[i] = s;
-+                } else {
-+                    g_cold_slot[i] = -1;
-+                    ++n_miss;
-+                }
-+            }
-+            int32_t keep = 0;
-+            for (int32_t i = 0; i < fill; ++i) {
-+                if (!g_hit_slot[d_lru_slots[i]]) {
-+                    g_idle_ids[keep]   = d_lru_ids[i];
-+                    g_idle_slots[keep] = d_lru_slots[i];
-+                    ++keep;
-+                }
-+            }
-+            const int32_t room        = cap - n_cold;
-+            const int32_t old         = (keep < room) ? keep : room;
-+            const int32_t n_evict     = keep - old;
-+            const int32_t fresh_avail = cap - fill;
-+            const int32_t new_fill    = old + n_cold;
-+
-+            for (int32_t j = 0; j < n_evict; ++j) {
-+                d_loc[g_idle_ids[j]] = -1;
-+            }
-+            int32_t r = 0;
-+            for (int32_t i = 0; i < n_cold; ++i) {
-+                if (g_cold_slot[i] < 0) {
-+                    const int32_t g        = g_cold[i];
-+                    const int32_t dst_slot = (r < fresh_avail) ? (fill + r) : g_idle_slots[r - fresh_avail];
-+                    g_cold_slot[i]         = dst_slot;
-+                    d_loc[g]               = dst_slot;
-+                    d_miss_cmds[2 * r + 0] = g;
-+                    d_miss_cmds[2 * r + 1] = dst_slot;
-+                    ++r;
-+                }
-+            }
-+            for (int32_t i = 0; i < old; ++i) {
-+                d_lru_ids[i]   = g_idle_ids[n_evict + i];
-+                d_lru_slots[i] = g_idle_slots[n_evict + i];
-+            }
-+            for (int32_t i = 0; i < n_cold; ++i) {
-+                d_lru_ids[old + i]   = g_cold[i];
-+                d_lru_slots[old + i] = g_cold_slot[i];
-+            }
-+            d_state[GGML_FLAT_KV_ST_FILL]        = new_fill;
-+            d_state[GGML_FLAT_KV_ST_MISS_COUNT]  = n_miss;
-+            d_state[GGML_FLAT_KV_ST_EVICT_COUNT] = n_evict;
-+            d_state[GGML_FLAT_KV_ST_N_COLD]      = n_cold;
-+
-+            uint64_t tm = (uint64_t(uint32_t(d_state[GGML_FLAT_KV_ST_TOTAL_MISSES_HI])) << 32) |
-+                           uint64_t(uint32_t(d_state[GGML_FLAT_KV_ST_TOTAL_MISSES_LO]));
-+            tm += uint64_t(n_miss);
-+            d_state[GGML_FLAT_KV_ST_TOTAL_MISSES_LO] = int32_t(tm & 0xFFFFFFFFu);
-+            d_state[GGML_FLAT_KV_ST_TOTAL_MISSES_HI] = int32_t(tm >> 32);
-+
-+            uint64_t te = (uint64_t(uint32_t(d_state[GGML_FLAT_KV_ST_TOTAL_EVICTS_HI])) << 32) |
-+                           uint64_t(uint32_t(d_state[GGML_FLAT_KV_ST_TOTAL_EVICTS_LO]));
-+            te += uint64_t(n_evict);
-+            d_state[GGML_FLAT_KV_ST_TOTAL_EVICTS_LO] = int32_t(te & 0xFFFFFFFFu);
-+            d_state[GGML_FLAT_KV_ST_TOTAL_EVICTS_HI] = int32_t(te >> 32);
-+        }
-+    }
-+    __syncthreads();
-+
-+    if (s_try_overflow != 0) {
++    if (flat_handle_cold_overflow(d_state, d_overflow, n_cold, cap, tid)) {
 +        return;
 +    }
 +
-+    const bool err = d_state[GGML_FLAT_KV_ST_ERROR_FLAG] != 0;
-+    for (int64_t e = tid; e < n_elems; e += 256) {
-+        const int32_t c = sel_rows[e];
-+        if (c < 0 || c >= kv_size) {
-+            mapped_rows[e] = -1;
-+        } else if (c < sink_tokens) {
-+            mapped_rows[e] = c;
-+        } else if (d_ring_cell[c % local_ring_tokens] == c) {
-+            mapped_rows[e] = sink_tokens + (c % local_ring_tokens);
-+        } else if (err) {
-+            mapped_rows[e] = -1;
++    const int32_t fill = s_scalars[0];
++
++    // 3. Parallel loc[g] lookup & 32-bit atomicOr hit_bits mark
++    for (int32_t i = tid; i < n_cold; i += 256) {
++        const int32_t slot = d_loc[g_cold[i]];
++        if (slot >= 0) {
++            atomicOr(&g_hit_bits[static_cast<uint32_t>(slot) >> 5], 1u << (static_cast<uint32_t>(slot) & 31u));
++            g_cold_slot[i] = slot;
 +        } else {
-+            const int32_t g = c / group_size;
-+            const int32_t s = d_loc[g];
-+            mapped_rows[e] = (s >= 0) ? (resident_rows + s * group_size + (c % group_size)) : -1;
++            g_cold_slot[i] = -1;
 +        }
 +    }
++    __syncthreads();
++
++    // 4. Chunked exact FIFO parallel compaction of idle entries (32 items/thread per pass)
++    constexpr int ICHUNK = 32;
++    constexpr int ISTEP  = 256 * ICHUNK; // 8192 entries/pass (1 pass for 224 MiB / 7057 slots!)
++    int32_t keep = 0;
++    for (int32_t ib = 0; ib < fill; ib += ISTEP) {
++        const int32_t base = ib + tid * ICHUNK;
++        uint32_t mask = 0u;
++        int cnt = 0;
++        for (int c = 0; c < ICHUNK; ++c) {
++            const int32_t idx = base + c;
++            if (idx < fill) {
++                const uint32_t s = static_cast<uint32_t>(d_lru_slots[idx]);
++                if (((g_hit_bits[s >> 5] >> (s & 31u)) & 1u) == 0u) {
++                    mask |= (1u << c);
++                    ++cnt;
++                }
++            }
++        }
++        int chunk_tot = 0;
++        const int off = flat_block_scan_exc_256(cnt, tid, s_warp, &chunk_tot);
++        if (cnt > 0) {
++            int out = keep + off;
++            uint32_t m = mask;
++            while (m) {
++                const int c = __ffs(m) - 1;
++                const int32_t idx = base + c;
++                g_idle_ids[out]   = d_lru_ids[idx];
++                g_idle_slots[out] = d_lru_slots[idx];
++                ++out;
++                m &= (m - 1u);
++            }
++        }
++        keep += chunk_tot;
++        __syncthreads();
++    }
++
++    flat_compute_lru_scalars(cap, fill, n_cold, keep, s_scalars, tid);
++    __syncthreads();
++
++    const int32_t old         = s_scalars[4];
++    const int32_t n_evict     = s_scalars[5];
++    const int32_t fresh_avail = s_scalars[6];
++    const int32_t new_fill    = s_scalars[7];
++
++    // 5. Parallel evict clear + chunked exact miss assignment
++    for (int32_t j = tid; j < n_evict; j += 256) {
++        d_loc[g_idle_ids[j]] = -1;
++    }
++    __syncthreads();
++
++    int32_t n_miss = 0;
++    for (int32_t cb = 0; cb < n_cold; cb += ISTEP) {
++        const int32_t base = cb + tid * ICHUNK;
++        uint32_t mask = 0u;
++        int cnt = 0;
++        for (int c = 0; c < ICHUNK; ++c) {
++            const int32_t idx = base + c;
++            if (idx < n_cold && g_cold_slot[idx] < 0) {
++                mask |= (1u << c);
++                ++cnt;
++            }
++        }
++        int chunk_tot = 0;
++        const int off = flat_block_scan_exc_256(cnt, tid, s_warp, &chunk_tot);
++        if (cnt > 0) {
++            int r = n_miss + off;
++            uint32_t m = mask;
++            while (m) {
++                const int c = __ffs(m) - 1;
++                const int32_t idx = base + c;
++                const int32_t g   = g_cold[idx];
++                const int32_t dst_slot = (r < fresh_avail) ? (fill + r) : g_idle_slots[r - fresh_avail];
++                g_cold_slot[idx]       = dst_slot;
++                d_loc[g]               = dst_slot;
++                d_miss_cmds[2 * r + 0] = g;
++                d_miss_cmds[2 * r + 1] = dst_slot;
++                ++r;
++                m &= (m - 1u);
++            }
++        }
++        n_miss += chunk_tot;
++        __syncthreads();
++    }
++
++    // 6. Coalesced parallel write of updated LRU queue
++    for (int32_t i = tid; i < new_fill; i += 256) {
++        if (i < old) {
++            d_lru_ids[i]   = g_idle_ids[n_evict + i];
++            d_lru_slots[i] = g_idle_slots[n_evict + i];
++        } else {
++            const int32_t ci = i - old;
++            d_lru_ids[i]   = g_cold[ci];
++            d_lru_slots[i] = g_cold_slot[ci];
++        }
++    }
++
++    // 7. Map sel_rows -> mapped_rows and update stats
++    flat_map_rows_and_stats(
++        sel_rows, mapped_rows, d_loc, d_ring_cell, d_state,
++        n_elems, kv_size, sink_tokens, resident_rows, cap,
++        new_fill, n_miss, n_evict, n_cold, grp_div, ring_div, tid);
 +}
 +
-+// Gather missed KV groups from mapped pinned host archive directly into GPU pool_k / pool_v.
-+// Reads miss_count directly from GPU memory (zero CPU roundtrip, CUDA-graph safe).
-+static __global__ void flat_kv_gather_vec4_kernel(
-+        uint4 * __restrict__         pool_k,
-+        uint4 * __restrict__         pool_v,
-+        const uint4 * __restrict__   arch_k,
-+        const uint4 * __restrict__   arch_v,
++// ============================================================================
++// 3. Warp-per-Row Coalesced Gather Kernels (Zero 64-bit div, Zero K/V straddle)
++// ============================================================================
++template <typename T>
++__device__ __forceinline__ void flat_gather_row_body(
++        T * __restrict__             pool_k,
++        T * __restrict__             pool_v,
++        const T * __restrict__       arch_k,
++        const T * __restrict__       arch_v,
 +        const int32_t * __restrict__ pool_meta,
-+        const size_t                 k_units,
-+        const size_t                 v_units,
++        const uint32_t               k_units,
++        const uint32_t               v_units,
 +        const int32_t                kv_size,
-+        const int32_t                group_size,
++        const flat_kv_div_params     grp_div,
 +        const int32_t                resident_rows,
 +        const int32_t                off_state,
 +        const int32_t                off_miss_cmds) {
@@ -1207,28 +1383,78 @@ index e69de29..e03e6be 100644
 +        return;
 +    }
 +    const int32_t * cmds      = pool_meta + off_miss_cmds;
-+    const size_t    row_units = k_units + v_units;
-+    const size_t    grp_units = size_t(group_size) * row_units;
-+    const size_t    total     = size_t(n_miss) * grp_units;
-+    const size_t    stride    = size_t(gridDim.x) * blockDim.x;
-+    for (size_t u = size_t(blockIdx.x) * blockDim.x + threadIdx.x; u < total; u += stride) {
-+        const size_t  m        = u / grp_units;
-+        const size_t  rem      = u - m * grp_units;
-+        const size_t  r        = rem / row_units;
-+        const size_t  c        = rem - r * row_units;
-+        const int32_t group_id = cmds[2 * m + 0];
-+        const int32_t dst_slot = cmds[2 * m + 1];
-+        const size_t  src_word = size_t(group_id) * group_size + r;
-+        if (src_word >= size_t(kv_size)) {
++    const uint32_t  g_sz      = grp_div.d;
++    const uint32_t  tot_rows  = static_cast<uint32_t>(n_miss) * g_sz;
++    const uint32_t  warp_id   = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
++    const uint32_t  n_warps   = (gridDim.x * blockDim.x) >> 5;
++    const uint32_t  lane      = threadIdx.x & 31u;
++
++    for (uint32_t item = warp_id; item < tot_rows; item += n_warps) {
++        uint32_t m = 0u, r = 0u;
++        flat_divmod_pos(item, grp_div, m, r);
++        const int32_t group_id = cmds[2u * m + 0u];
++        const int32_t dst_slot = cmds[2u * m + 1u];
++        const size_t  src_row  = size_t(group_id) * g_sz + r;
++        if (src_row >= size_t(kv_size)) {
 +            continue;
 +        }
-+        const size_t dst_row = size_t(resident_rows) + size_t(dst_slot) * group_size + r;
-+        if (c < k_units) {
-+            pool_k[dst_row * k_units + c] = arch_k[src_word * k_units + c];
-+        } else {
-+            pool_v[dst_row * v_units + (c - k_units)] = arch_v[src_word * v_units + (c - k_units)];
++        const size_t dst_row = size_t(resident_rows) + size_t(dst_slot) * g_sz + r;
++        T *       pk_dst = pool_k + dst_row * k_units;
++        const T * ak_src = arch_k + src_row * k_units;
++        T *       pv_dst = pool_v + dst_row * v_units;
++        const T * av_src = arch_v + src_row * v_units;
++
++        // Overlap PCIe reads for common <= 64-unit rows before issuing stores.
++        if constexpr (sizeof(T) == 16) {
++            if (k_units <= 64u && v_units <= 32u) {
++                uint4 k0 = {}, k1 = {}, v0 = {};
++                if (lane < k_units) {
++                    k0 = __ldcs(ak_src + lane);
++                }
++                if (lane + 32u < k_units) {
++                    k1 = __ldcs(ak_src + lane + 32u);
++                }
++                if (lane < v_units) {
++                    v0 = __ldcs(av_src + lane);
++                }
++                if (lane < k_units) {
++                    pk_dst[lane] = k0;
++                }
++                if (lane + 32u < k_units) {
++                    pk_dst[lane + 32u] = k1;
++                }
++                if (lane < v_units) {
++                    pv_dst[lane] = v0;
++                }
++                continue;
++            }
++        }
++        for (uint32_t c = lane; c < k_units; c += 32u) {
++            pk_dst[c] = ak_src[c];
++        }
++        for (uint32_t c = lane; c < v_units; c += 32u) {
++            pv_dst[c] = av_src[c];
 +        }
 +    }
++}
++
++static __global__ void flat_kv_gather_vec4_kernel(
++        uint4 * __restrict__         pool_k,
++        uint4 * __restrict__         pool_v,
++        const uint4 * __restrict__   arch_k,
++        const uint4 * __restrict__   arch_v,
++        const int32_t * __restrict__ pool_meta,
++        const uint32_t               k_units,
++        const uint32_t               v_units,
++        const int32_t                kv_size,
++        const flat_kv_div_params     grp_div,
++        const int32_t                resident_rows,
++        const int32_t                off_state,
++        const int32_t                off_miss_cmds) {
++    flat_gather_row_body<uint4>(
++        pool_k, pool_v, arch_k, arch_v, pool_meta,
++        k_units, v_units, kv_size, grp_div, resident_rows,
++        off_state, off_miss_cmds);
 +}
 +
 +static __global__ void flat_kv_gather_bytes_kernel(
@@ -1237,40 +1463,17 @@ index e69de29..e03e6be 100644
 +        const char * __restrict__    arch_k,
 +        const char * __restrict__    arch_v,
 +        const int32_t * __restrict__ pool_meta,
-+        const size_t                 row_bytes_k,
-+        const size_t                 row_bytes_v,
++        const uint32_t               row_bytes_k,
++        const uint32_t               row_bytes_v,
 +        const int32_t                kv_size,
-+        const int32_t                group_size,
++        const flat_kv_div_params     grp_div,
 +        const int32_t                resident_rows,
 +        const int32_t                off_state,
 +        const int32_t                off_miss_cmds) {
-+    const int32_t n_miss = pool_meta[off_state + GGML_FLAT_KV_ST_MISS_COUNT];
-+    if (n_miss <= 0) {
-+        return;
-+    }
-+    const int32_t * cmds      = pool_meta + off_miss_cmds;
-+    const size_t    row_bytes = row_bytes_k + row_bytes_v;
-+    const size_t    grp_bytes = size_t(group_size) * row_bytes;
-+    const size_t    total     = size_t(n_miss) * grp_bytes;
-+    const size_t    stride    = size_t(gridDim.x) * blockDim.x;
-+    for (size_t u = size_t(blockIdx.x) * blockDim.x + threadIdx.x; u < total; u += stride) {
-+        const size_t  m        = u / grp_bytes;
-+        const size_t  rem      = u - m * grp_bytes;
-+        const size_t  r        = rem / row_bytes;
-+        const size_t  b        = rem - r * row_bytes;
-+        const int32_t group_id = cmds[2 * m + 0];
-+        const int32_t dst_slot = cmds[2 * m + 1];
-+        const size_t  src_word = size_t(group_id) * group_size + r;
-+        if (src_word >= size_t(kv_size)) {
-+            continue;
-+        }
-+        const size_t dst_row = size_t(resident_rows) + size_t(dst_slot) * group_size + r;
-+        if (b < row_bytes_k) {
-+            pool_k[dst_row * row_bytes_k + b] = arch_k[src_word * row_bytes_k + b];
-+        } else {
-+            pool_v[dst_row * row_bytes_v + (b - row_bytes_k)] = arch_v[src_word * row_bytes_v + (b - row_bytes_k)];
-+        }
-+    }
++    flat_gather_row_body<char>(
++        pool_k, pool_v, arch_k, arch_v, pool_meta,
++        row_bytes_k, row_bytes_v, kv_size, grp_div, resident_rows,
++        off_state, off_miss_cmds);
 +}
 +
 +static void flat_kv_launch_update(
@@ -1282,10 +1485,12 @@ index e69de29..e03e6be 100644
 +        int32_t *                       pool_meta,
 +        int32_t *                       d_overflow = nullptr) {
 +    cudaStream_t stream = ctx.stream();
++    const flat_kv_div_params grp_div  = flat_kv_make_div(d.group_size);
++    const flat_kv_div_params ring_div = flat_kv_make_div(d.local_ring_tokens);
 +    if (d.max_groups <= FLAT_FAST_MAX_GROUPS && d.cap <= FLAT_FAST_MAX_CAP) {
 +        flat_kv_pool_update_fast_kernel<<<1, 256, 0, stream>>>(
 +            sel_rows, mapped_rows, pool_meta, d_overflow, n_elems,
-+            d.kv_size, d.group_size, d.sink_tokens, d.local_ring_tokens,
++            d.kv_size, grp_div, d.sink_tokens, d.local_ring_tokens, ring_div,
 +            d.cap, d.max_groups,
 +            d.off_lru_ids, d.off_lru_slots, d.off_ring_cell, d.off_state, d.off_miss_cmds);
 +    } else {
@@ -1293,7 +1498,7 @@ index e69de29..e03e6be 100644
 +        ggml_cuda_pool_alloc<int32_t> scratch(ctx.pool(), n_words);
 +        flat_kv_pool_update_general_kernel<<<1, 256, 0, stream>>>(
 +            sel_rows, mapped_rows, pool_meta, scratch.get(), d_overflow, n_elems,
-+            d.kv_size, d.group_size, d.sink_tokens, d.local_ring_tokens,
++            d.kv_size, grp_div, d.sink_tokens, d.local_ring_tokens, ring_div,
 +            d.cap, d.max_groups,
 +            d.off_lru_ids, d.off_lru_slots, d.off_ring_cell, d.off_state, d.off_miss_cmds);
 +    }
@@ -1308,29 +1513,35 @@ index e69de29..e03e6be 100644
 +        int32_t *                       pool_meta) {
 +    cudaStream_t stream = ctx.stream();
 +    const int32_t resident_rows = d.sink_tokens + d.local_ring_tokens;
++    const flat_kv_div_params grp_div = flat_kv_make_div(d.group_size);
 +    const bool vec4_ok = (((uintptr_t) pool_k | (uintptr_t) pool_v |
 +                           (uintptr_t) d.arch_k | (uintptr_t) d.arch_v |
 +                           d.row_bytes_k | d.row_bytes_v) & 15) == 0;
++    GGML_ASSERT(d.row_bytes_k <= UINT32_MAX && d.row_bytes_v <= UINT32_MAX);
 +    if (vec4_ok) {
-+        flat_kv_gather_vec4_kernel<<<128, 256, 0, stream>>>(
++        flat_kv_gather_vec4_kernel<<<128, 128, 0, stream>>>(
 +            reinterpret_cast<uint4 *>(pool_k),
 +            reinterpret_cast<uint4 *>(pool_v),
 +            reinterpret_cast<const uint4 *>(d.arch_k),
 +            reinterpret_cast<const uint4 *>(d.arch_v),
 +            pool_meta,
-+            d.row_bytes_k >> 4,
-+            d.row_bytes_v >> 4,
++            static_cast<uint32_t>(d.row_bytes_k >> 4),
++            static_cast<uint32_t>(d.row_bytes_v >> 4),
 +            d.kv_size,
-+            d.group_size,
++            grp_div,
 +            resident_rows,
 +            d.off_state,
 +            d.off_miss_cmds);
 +    } else {
-+        flat_kv_gather_bytes_kernel<<<128, 256, 0, stream>>>(
++        flat_kv_gather_bytes_kernel<<<128, 128, 0, stream>>>(
 +            pool_k, pool_v, d.arch_k, d.arch_v, pool_meta,
-+            d.row_bytes_k, d.row_bytes_v,
-+            d.kv_size, d.group_size, resident_rows,
-+            d.off_state, d.off_miss_cmds);
++            static_cast<uint32_t>(d.row_bytes_k),
++            static_cast<uint32_t>(d.row_bytes_v),
++            d.kv_size,
++            grp_div,
++            resident_rows,
++            d.off_state,
++            d.off_miss_cmds);
 +    }
 +    CUDA_CHECK(cudaGetLastError());
 +}
@@ -1498,62 +1709,36 @@ index e69de29..e03e6be 100644
 +        const int32_t * group_rows = reinterpret_cast<const int32_t *>(rows_base + size_t(g) * sel_rows->nb[1]);
 +
 +        while (true) {
-+            if (B > 1) {
-+                flat_kv_launch_update(
-+                    ctx, *d,
-+                    group_rows,
-+                    mapped_slice_buf.get(),
-+                    B * n_res,
-+                    static_cast<int32_t *>(pool_meta->data),
-+                    d_overflow_buf.get());
++            flat_kv_launch_update(
++                ctx, *d,
++                group_rows,
++                mapped_slice_buf.get(),
++                B * n_res,
++                static_cast<int32_t *>(pool_meta->data),
++                d_overflow_buf.get());
 +
-+                int32_t h_overflow = 0;
-+                CUDA_CHECK(cudaMemcpyAsync(
-+                    &h_overflow,
-+                    d_overflow_buf.get(),
-+                    sizeof(int32_t),
-+                    cudaMemcpyDeviceToHost,
-+                    ctx.stream()));
-+                CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++            int32_t h_overflow = 0;
++            CUDA_CHECK(cudaMemcpyAsync(
++                &h_overflow,
++                d_overflow_buf.get(),
++                sizeof(int32_t),
++                cudaMemcpyDeviceToHost,
++                ctx.stream()));
++            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
 +
-+                if (h_overflow != 0) {
++            if (h_overflow != 0) {
++                if (B > 1) {
 +                    B = std::max<int64_t>(1, B / 2);
 +                    continue;
 +                }
-+                flat_kv_launch_gather(
-+                    ctx, *d,
-+                    static_cast<char *>(pool_k->data),
-+                    static_cast<char *>(pool_v->data),
-+                    static_cast<int32_t *>(pool_meta->data));
-+                break;
-+            } else {
-+                flat_kv_launch_update(
-+                    ctx, *d,
-+                    group_rows,
-+                    mapped_slice_buf.get(),
-+                    n_res,
-+                    static_cast<int32_t *>(pool_meta->data),
-+                    d_overflow_buf.get());
-+
-+                int32_t h_overflow = 0;
-+                CUDA_CHECK(cudaMemcpyAsync(
-+                    &h_overflow,
-+                    d_overflow_buf.get(),
-+                    sizeof(int32_t),
-+                    cudaMemcpyDeviceToHost,
-+                    ctx.stream()));
-+                CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-+
-+                if (h_overflow != 0) {
-+                    GGML_ABORT("flat-kv-pool: single-group cold groups exceed pool capacity (%d); increase --flat-kv-pool-mib", d->cap);
-+                }
-+                flat_kv_launch_gather(
-+                    ctx, *d,
-+                    static_cast<char *>(pool_k->data),
-+                    static_cast<char *>(pool_v->data),
-+                    static_cast<int32_t *>(pool_meta->data));
-+                break;
++                GGML_ABORT("flat-kv-pool: single-group cold groups exceed pool capacity (%d); increase --flat-kv-pool-mib", d->cap);
 +            }
++            flat_kv_launch_gather(
++                ctx, *d,
++                static_cast<char *>(pool_k->data),
++                static_cast<char *>(pool_v->data),
++                static_cast<int32_t *>(pool_meta->data));
++            break;
 +        }
 +
 +        q_slice.ne[3]    = B;
@@ -1795,7 +1980,7 @@ index c52bb44..9317394 100644
      bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
 diff --git a/src/llama-flat-kv-pool.cpp b/src/llama-flat-kv-pool.cpp
 new file mode 100644
-index e69de29..bc0babe 100644
+index 000000000..eee649be7
 --- /dev/null
 +++ b/src/llama-flat-kv-pool.cpp
 @@ -0,0 +1,725 @@
@@ -1987,7 +2172,7 @@ index e69de29..bc0babe 100644
 +        constexpr size_t MIB = 1024ull * 1024ull;
 +        size_t auto_mib = 64u;
 +        if (total_vram > 16u * GIB) {
-+            // Keep <= 256K in the zero-scratch <=3,584-slot smem kernel (112 MiB); widen at 512K+
++            // Use 112 MiB up to 256K (static-smem fast kernel) and 224 MiB at 512K+ (parallel general kernel)
 +            auto_mib = (kv_size > 262144u) ? 224u : 112u;
 +        } else if (total_vram > 8u * GIB) {
 +            auto_mib = 112u;
@@ -3293,7 +3478,7 @@ index b1468af..49c2986 100644
                      ggml_tensor * k_cur,
                      ggml_tensor * v_cur,
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index f485d91..f1ed425 100644
+index f485d91a0..c4f72df39 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1,5 +1,6 @@
@@ -3303,7 +3488,7 @@ index f485d91..f1ed425 100644
  #include "llama-memory-hybrid-idx.h"
  #include "llama-memory-recurrent.h"
  
-@@ -789,6 +790,42 @@ public:
+@@ -789,6 +790,50 @@ public:
              return;
          }
          mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
@@ -3317,36 +3502,44 @@ index f485d91..f1ed425 100644
 +            const uint32_t  ring = fp->get_local_ring_tokens();
 +            const int64_t   sb   = fp->get_stage_base();
 +
-+            std::vector<int64_t> stage_v(n);
-+            std::vector<int64_t> ring_v(n, -1);
-+            std::vector<uint8_t> ring_claimed(ring, 0);
++            flat_stage_buf_.resize(n);
++            flat_ring_buf_.assign(n, -1);
 +
-+            // Reverse scan: if a fragmented cache allocates cells c and c+ring in the same ubatch,
-+            // both write to distinct staging rows and archive cleanly, while only the latest winner
-+            // writes to the shared ring slot (the other falls back to the cold pool via arch).
-+            for (int64_t i = int64_t(n) - 1; i >= 0; --i) {
-+                stage_v[size_t(i)] = sb + i;
-+                const int64_t c = src[i];
-+                if (c < 0) {
-+                    continue;
++            if (n == 1) {
++                flat_stage_buf_[0] = sb;
++                const int64_t c = src[0];
++                if (c >= 0) {
++                    flat_ring_buf_[0] = (c < int64_t(sink)) ? c : (int64_t(sink) + (c % int64_t(ring)));
 +                }
-+                if (c < int64_t(sink)) {
-+                    ring_v[size_t(i)] = c;
-+                } else {
-+                    const uint32_t bucket = static_cast<uint32_t>(c % int64_t(ring));
-+                    if (!ring_claimed[bucket]) {
-+                        ring_claimed[bucket] = 1;
-+                        ring_v[size_t(i)] = int64_t(sink) + int64_t(bucket);
++            } else {
++                flat_ring_claimed_.assign(ring, 0);
++                // Reverse scan: if a fragmented cache allocates cells c and c+ring in the same ubatch,
++                // both write to distinct staging rows and archive cleanly, while only the latest winner
++                // writes to the shared ring slot (the other falls back to the cold pool via arch).
++                for (int64_t i = int64_t(n) - 1; i >= 0; --i) {
++                    flat_stage_buf_[size_t(i)] = sb + i;
++                    const int64_t c = src[i];
++                    if (c < 0) {
++                        continue;
++                    }
++                    if (c < int64_t(sink)) {
++                        flat_ring_buf_[size_t(i)] = c;
++                    } else {
++                        const uint32_t bucket = static_cast<uint32_t>(c % int64_t(ring));
++                        if (!flat_ring_claimed_[bucket]) {
++                            flat_ring_claimed_[bucket] = 1;
++                            flat_ring_buf_[size_t(i)] = int64_t(sink) + int64_t(bucket);
++                        }
 +                    }
 +                }
 +            }
-+            ggml_backend_tensor_set(flat_stage_idxs, stage_v.data(), 0, stage_v.size() * sizeof(int64_t));
-+            ggml_backend_tensor_set(flat_ring_dst,   ring_v.data(),  0, ring_v.size()  * sizeof(int64_t));
++            ggml_backend_tensor_set(flat_stage_idxs, flat_stage_buf_.data(), 0, flat_stage_buf_.size() * sizeof(int64_t));
++            ggml_backend_tensor_set(flat_ring_dst,   flat_ring_buf_.data(),  0, flat_ring_buf_.size()  * sizeof(int64_t));
 +        }
          mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                                ubatch, new_pool_pos);
      }
-@@ -860,13 +897,20 @@ public:
+@@ -860,13 +905,20 @@ public:
          bool res = true;
  
          res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
@@ -3368,7 +3561,7 @@ index f485d91..f1ed425 100644
  
          return res;
      }
-@@ -884,14 +928,27 @@ public:
+@@ -884,14 +936,27 @@ public:
      // the query tile of the flash attention kernels
      // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
      // the growing graphs of a prompt then re-plan it at every ubatch
@@ -3398,15 +3591,18 @@ index f485d91..f1ed425 100644
      ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
      ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
      ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
-@@ -907,6 +964,7 @@ public:
+@@ -907,6 +972,10 @@ public:
      uint32_t n_sel = 0;
      uint32_t n_kv  = 0;
      uint32_t n_group = 0; // see sel_group
 +    bool flat_single_shot = false;
++    mutable std::vector<int64_t> flat_stage_buf_;
++    mutable std::vector<int64_t> flat_ring_buf_;
++    mutable std::vector<uint8_t> flat_ring_claimed_;
  };
  
  llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
-@@ -919,6 +977,17 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+@@ -919,6 +988,17 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
      auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
  
      inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
@@ -3424,7 +3620,7 @@ index f485d91..f1ed425 100644
      inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
      inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
      inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
-@@ -938,7 +1007,10 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+@@ -938,7 +1018,10 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
      inp->n_new = mctx_hyb->get_n_kpool_new();
      // the top blocks plus the tail
      inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
@@ -3436,7 +3632,7 @@ index f485d91..f1ed425 100644
  
      inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
      ggml_set_input(inp->new_pool_idxs);
-@@ -1237,15 +1309,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1237,15 +1320,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
  
  // Dense GQA self-attention over the cells that the QSA mask keeps.
  ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
@@ -3463,7 +3659,7 @@ index f485d91..f1ed425 100644
      // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
      // has already scored with its own query in build_qsa_sel, so the selection is unaffected.
      if (inp->self_k_rot[il]) {
-@@ -1264,7 +1338,61 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -1264,7 +1349,61 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
      ggml_build_forward_expand(gf, v_cur);
      ggml_build_forward_expand(gf, k_cur);
  
@@ -3526,7 +3722,7 @@ index f485d91..f1ed425 100644
  
      // store to KV cache
      {
-@@ -1279,7 +1407,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -1279,7 +1418,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
      ggml_tensor * k = mctx_cur->get_k(ctx0, il);
      ggml_tensor * v = mctx_cur->get_v(ctx0, il);
  
@@ -3534,7 +3730,7 @@ index f485d91..f1ed425 100644
      if (sel_rows) {
          // one slice per group of tokens over the group's list of cells, K/V are shared by the slices
          const int64_t n_group  = sel->ne[1]/sel_rows->ne[1];
-@@ -1382,7 +1509,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1382,7 +1520,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
          Vcur = ggml_pad(ctx0, Vcur, 0, 0, n_kv_pad, 0);
          cur = build_attn_mha(Qcur, Kcur, Vcur, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
      } else if (sel) {
