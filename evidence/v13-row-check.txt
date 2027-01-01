@@ -1,0 +1,154 @@
+Row check. Source: scripts/row_check.cpp. "v1.1's batches" are the smaller batches v1.1 cuts the work into.
+plain and spread: output compared with stock and with a 64-bit reference. aimed: every query points at one known row, so the output shows which row was read. late: the spread queries again after all evictions.
+
+RTX 3080 10 GB (sm_86, Windows), December 31, 2026
+
+=== v1.3, usual fetching
+[v1.3 mode 1 plant 0] rows per question group 3148 to 3152; v1.1 batches: 4x32; most cold blocks in one: 3168 of 3528
+plain  largest value 0.629 | error against 64 bit: stock 3.50e-03 (question 288, median question 3.42e-03), flat 5.34e-03 (question 180, median question 4.26e-03), flat in v1.1's batches 3.50e-03
+plain  flat against stock 4.41e-03 | both in v1.1's batches 0.00e+00 | stock against itself in v1.1's batches 0.00e+00
+plain  against the output of v1.1: as it is 4.41e-03, in v1.1's batches 0.00e+00; error of v1.1 against 64 bit 3.50e-03
+spread largest value 1.699 | error against 64 bit: stock 1.14e-02 (question 281, median question 3.22e-03), flat 1.14e-02 (question 281, median question 2.67e-03), flat in v1.1's batches 1.14e-02
+spread flat against stock 9.00e-03 | both in v1.1's batches 0.00e+00 | stock against itself in v1.1's batches 0.00e+00
+spread against the output of v1.1: as it is 9.00e-03, in v1.1's batches 0.00e+00; error of v1.1 against 64 bit 1.14e-02
+aimed  99 rounds, 811008 answers checked (659232 of fetched rows), 403344 and 403344 of 403344 row and group pairs covered, 241172 fetches, 237644 evictions
+aimed  wrong rows: flat 0, stock 0 | largest error of a right answer 2.83e-04, of any 2.83e-04
+late   spread questions after the aimed rounds, pool not reset, in v1.1's batch sizes: 0 of 10 checks differ from stock, largest difference 0.00e+00 (45015 more fetches, 45015 more evictions)
+PASS v1.3 mode 1: every selected row was the right one (10 s)
+
+=== v1.3, heavy fetching
+[v1.3 mode 2 plant 0] rows per question group 4496 to 4536; v1.1 batches: 16x8; most cold blocks in one: 3207 of 3528
+plain  largest value 0.666 | error against 64 bit: stock 3.77e-03 (question 352, median question 3.51e-03), flat 4.85e-03 (question 300, median question 2.93e-03), flat in v1.1's batches 3.45e-03
+plain  flat against stock 3.01e-03 | both in v1.1's batches 0.00e+00 | stock against itself in v1.1's batches 2.33e-03
+plain  against the output of v1.1: as it is 1.68e-03, in v1.1's batches 0.00e+00; error of v1.1 against 64 bit 3.45e-03
+spread largest value 1.581 | error against 64 bit: stock 1.56e-02 (question 32, median question 3.45e-03), flat 5.70e-03 (question 465, median question 1.71e-03), flat in v1.1's batches 5.34e-03
+spread flat against stock 1.43e-02 | both in v1.1's batches 0.00e+00 | stock against itself in v1.1's batches 1.36e-02
+spread against the output of v1.1: as it is 5.67e-03, in v1.1's batches 0.00e+00; error of v1.1 against 64 bit 5.34e-03
+aimed  142 rounds, 1163264 answers checked (1008736 of fetched rows), 578096 and 578096 of 578096 row and group pairs covered, 1819890 fetches, 1816362 evictions
+aimed  wrong rows: flat 0, stock 0 | largest error of a right answer 2.83e-04, of any 2.83e-04
+late   spread questions after the aimed rounds, pool not reset, in v1.1's batch sizes: 0 of 10 checks differ from stock, largest difference 0.00e+00 (570401 more fetches, 570401 more evictions)
+PASS v1.3 mode 2: every selected row was the right one (14 s)
+
+=== v1.3 with a planted wrong row
+[v1.3p1 mode 1 plant 1] rows per question group 3148 to 3152; v1.1 batches: 4x32; most cold blocks in one: 3168 of 3528
+plain  largest value 0.629 | error against 64 bit: stock 3.50e-03 (question 288, median question 3.42e-03), flat 5.34e-03 (question 180, median question 4.26e-03), flat in v1.1's batches 3.50e-03
+plain  flat against stock 4.41e-03 | both in v1.1's batches 0.00e+00 | stock against itself in v1.1's batches 0.00e+00
+spread largest value 1.699 | error against 64 bit: stock 1.14e-02 (question 281, median question 3.22e-03), flat 5.83e-02 (question 223, median question 2.75e-03), flat in v1.1's batches 5.84e-02
+spread flat against stock 5.83e-02 | both in v1.1's batches 5.84e-02 | stock against itself in v1.1's batches 0.00e+00
+WRONG round 13 question 62 head 1: wanted row 8685, error 3.75, nearest row 9049 (off by 0.00)
+WRONG round 13 question 62 head 9: wanted row 8685, error 3.50, nearest row 9049 (off by 0.00)
+WRONG round 13 question 66 head 1: wanted row 8685, error 3.75, nearest row 9049 (off by 0.00)
+WRONG round 13 question 66 head 9: wanted row 8685, error 3.50, nearest row 9049 (off by 0.00)
+WRONG round 15 question 245 head 5: wanted row 8685, error 3.75, nearest row 9049 (off by 0.00)
+WRONG round 15 question 245 head 13: wanted row 8685, error 3.50, nearest row 9049 (off by 0.00)
+aimed  99 rounds, 811008 answers checked (659232 of fetched rows), 403344 and 403344 of 403344 row and group pairs covered, 241172 fetches, 237644 evictions
+aimed  wrong rows: flat 20, stock 0 | largest error of a right answer 2.83e-04, of any 3.75e+00
+late   spread questions after the aimed rounds, pool not reset, in v1.1's batch sizes: 10 of 10 checks differ from stock, largest difference 5.25e-01 (45015 more fetches, 45015 more evictions)
+CAUGHT v1.3p1 mode 1: planted row 8685 with the content of row 9049, asked 20 times, caught 20 times, named right 20 times, wrong elsewhere 0 (9 s)
+
+=== v1.3 with wrong keys and values planted, heavy fetching
+[v1.3p2 mode 2 plant 2] rows per question group 4496 to 4536; v1.1 batches: 16x8; most cold blocks in one: 3207 of 3528
+plain  largest value 0.666 | error against 64 bit: stock 3.77e-03 (question 352, median question 3.51e-03), flat 4.85e-03 (question 300, median question 2.93e-03), flat in v1.1's batches 3.45e-03
+plain  flat against stock 3.01e-03 | both in v1.1's batches 1.79e-07 | stock against itself in v1.1's batches 2.33e-03
+spread largest value 1.581 | error against 64 bit: stock 1.56e-02 (question 32, median question 3.45e-03), flat 8.96e-02 (question 333, median question 1.74e-03), flat in v1.1's batches 8.97e-02
+spread flat against stock 8.88e-02 | both in v1.1's batches 8.95e-02 | stock against itself in v1.1's batches 1.36e-02
+WRONG round 16 question 8 head 0: wanted row 13104, error 3.75, nearest row 33133 (off by 0.00)
+WRONG round 16 question 8 head 8: wanted row 13104, error 3.43, nearest row 36298 (off by 2.00)
+WRONG round 16 question 12 head 0: wanted row 13104, error 3.75, nearest row 33133 (off by 0.00)
+WRONG round 16 question 12 head 8: wanted row 13104, error 3.43, nearest row 36298 (off by 2.00)
+WRONG round 26 question 474 head 4: wanted row 13104, error 3.75, nearest row 33133 (off by 0.00)
+WRONG round 26 question 474 head 12: wanted row 13104, error 3.43, nearest row 36298 (off by 2.00)
+aimed  142 rounds, 1163264 answers checked (1008736 of fetched rows), 578096 and 578096 of 578096 row and group pairs covered, 1819890 fetches, 1816362 evictions
+aimed  wrong rows: flat 16, stock 0 | largest error of a right answer 2.83e-04, of any 3.75e+00
+late   spread questions after the aimed rounds, pool not reset, in v1.1's batch sizes: 10 of 10 checks differ from stock, largest difference 1.03e-01 (570401 more fetches, 570401 more evictions)
+CAUGHT v1.3p2 mode 2: planted row 13104 with the content of row 13468, asked 16 times, caught 16 times, named right 0 times, wrong elsewhere 0 (17 s)
+
+RTX 2060 6 GB (sm_75, Linux), December 31, 2026
+
+=== v1.3, usual fetching
+[new mode 1 plant 0] rows per question group 3148 to 3152; v1.1 batches: 4x32; most cold blocks in one: 3168 of 3528
+plain  largest value 0.629 | error against 64 bit: stock 3.50e-03 (question 288, median question 3.42e-03), flat 3.50e-03 (question 288, median question 3.42e-03), flat in v1.1's batches 5.17e-03
+plain  flat against stock 0.00e+00 | both in v1.1's batches 0.00e+00 | stock against itself in v1.1's batches 4.47e-03
+plain  against the output of v1.2: as it is 0.00e+00, in v1.1's batches 4.47e-03; error of v1.2 against 64 bit 3.50e-03
+spread largest value 1.699 | error against 64 bit: stock 1.14e-02 (question 281, median question 3.21e-03), flat 1.14e-02 (question 281, median question 3.21e-03), flat in v1.1's batches 1.14e-02
+spread flat against stock 0.00e+00 | both in v1.1's batches 0.00e+00 | stock against itself in v1.1's batches 1.04e-02
+spread against the output of v1.2: as it is 0.00e+00, in v1.1's batches 1.04e-02; error of v1.2 against 64 bit 1.14e-02
+aimed  99 rounds, 811008 answers checked (659232 of fetched rows), 403344 and 403344 of 403344 row and group pairs covered, 241172 fetches, 237644 evictions
+aimed  wrong rows: flat 0, stock 0 | largest error of a right answer 2.83e-04, of any 2.83e-04
+late   spread questions after the aimed rounds, pool not reset, in v1.1's batch sizes: 0 of 10 checks differ from stock, largest difference 0.00e+00 (45015 more fetches, 45015 more evictions)
+PASS new mode 1: every selected row was the right one (12 s)
+
+=== v1.3, heavy fetching
+[new mode 2 plant 0] rows per question group 4496 to 4536; v1.1 batches: 16x8; most cold blocks in one: 3207 of 3528
+plain  largest value 0.666 | error against 64 bit: stock 3.77e-03 (question 352, median question 3.51e-03), flat 3.77e-03 (question 352, median question 3.51e-03), flat in v1.1's batches 6.27e-03
+plain  flat against stock 0.00e+00 | both in v1.1's batches 0.00e+00 | stock against itself in v1.1's batches 3.01e-03
+plain  against the output of v1.2: as it is 3.01e-03, in v1.1's batches 0.00e+00; error of v1.2 against 64 bit 6.27e-03
+spread largest value 1.581 | error against 64 bit: stock 1.56e-02 (question 32, median question 3.46e-03), flat 1.56e-02 (question 32, median question 3.46e-03), flat in v1.1's batches 1.05e-02
+spread flat against stock 0.00e+00 | both in v1.1's batches 0.00e+00 | stock against itself in v1.1's batches 1.45e-02
+spread against the output of v1.2: as it is 1.45e-02, in v1.1's batches 0.00e+00; error of v1.2 against 64 bit 1.05e-02
+aimed  142 rounds, 1163264 answers checked (1008736 of fetched rows), 578096 and 578096 of 578096 row and group pairs covered, 1819890 fetches, 1816362 evictions
+aimed  wrong rows: flat 0, stock 0 | largest error of a right answer 2.83e-04, of any 2.83e-04
+late   spread questions after the aimed rounds, pool not reset, in v1.1's batch sizes: 0 of 10 checks differ from stock, largest difference 0.00e+00 (570401 more fetches, 570401 more evictions)
+PASS new mode 2: every selected row was the right one (18 s)
+
+=== v1.3 with planted fault 1, mode 1
+[newp1 mode 1 plant 1] rows per question group 3148 to 3152; v1.1 batches: 4x32; most cold blocks in one: 3168 of 3528
+plain  largest value 0.629 | error against 64 bit: stock 3.50e-03 (question 288, median question 3.42e-03), flat 3.50e-03 (question 288, median question 3.42e-03), flat in v1.1's batches 5.17e-03
+plain  flat against stock 0.00e+00 | both in v1.1's batches 0.00e+00 | stock against itself in v1.1's batches 4.47e-03
+spread largest value 1.699 | error against 64 bit: stock 1.14e-02 (question 281, median question 3.21e-03), flat 5.85e-02 (question 223, median question 3.29e-03), flat in v1.1's batches 5.85e-02
+spread flat against stock 5.85e-02 | both in v1.1's batches 5.85e-02 | stock against itself in v1.1's batches 1.04e-02
+WRONG round 13 question 62 head 1: wanted row 8685, error 3.75, nearest row 9049 (off by 0.00)
+WRONG round 13 question 62 head 9: wanted row 8685, error 3.50, nearest row 9049 (off by 0.00)
+WRONG round 13 question 66 head 1: wanted row 8685, error 3.75, nearest row 9049 (off by 0.00)
+WRONG round 13 question 66 head 9: wanted row 8685, error 3.50, nearest row 9049 (off by 0.00)
+WRONG round 15 question 245 head 5: wanted row 8685, error 3.75, nearest row 9049 (off by 0.00)
+WRONG round 15 question 245 head 13: wanted row 8685, error 3.50, nearest row 9049 (off by 0.00)
+aimed  99 rounds, 811008 answers checked (659232 of fetched rows), 403344 and 403344 of 403344 row and group pairs covered, 241172 fetches, 237644 evictions
+aimed  wrong rows: flat 20, stock 0 | largest error of a right answer 2.83e-04, of any 3.75e+00
+late   spread questions after the aimed rounds, pool not reset, in v1.1's batch sizes: 10 of 10 checks differ from stock, largest difference 5.25e-01 (45015 more fetches, 45015 more evictions)
+CAUGHT newp1 mode 1: planted row 8685 with the content of row 9049, asked 20 times, caught 20 times, named right 20 times, wrong elsewhere 0 (12 s)
+
+=== v1.3 with planted fault 2, mode 1
+[newp2 mode 1 plant 2] rows per question group 3148 to 3152; v1.1 batches: 4x32; most cold blocks in one: 3168 of 3528
+plain  largest value 0.629 | error against 64 bit: stock 3.50e-03 (question 288, median question 3.42e-03), flat 3.50e-03 (question 288, median question 3.42e-03), flat in v1.1's batches 5.17e-03
+plain  flat against stock 1.79e-07 | both in v1.1's batches 1.79e-07 | stock against itself in v1.1's batches 4.47e-03
+spread largest value 1.699 | error against 64 bit: stock 1.14e-02 (question 281, median question 3.21e-03), flat 3.62e-02 (question 184, median question 3.29e-03), flat in v1.1's batches 3.62e-02
+spread flat against stock 3.60e-02 | both in v1.1's batches 3.60e-02 | stock against itself in v1.1's batches 1.04e-02
+WRONG round 13 question 62 head 1: wanted row 8685, error 3.46, nearest row 427 (off by 0.10)
+WRONG round 13 question 62 head 9: wanted row 8685, error 3.74, nearest row 127460 (off by 0.03)
+WRONG round 13 question 66 head 1: wanted row 8685, error 3.46, nearest row 427 (off by 0.10)
+WRONG round 13 question 66 head 9: wanted row 8685, error 3.74, nearest row 127460 (off by 0.03)
+WRONG round 15 question 245 head 5: wanted row 8685, error 3.46, nearest row 427 (off by 0.10)
+WRONG round 15 question 245 head 13: wanted row 8685, error 3.74, nearest row 127460 (off by 0.03)
+aimed  99 rounds, 811008 answers checked (659232 of fetched rows), 403344 and 403344 of 403344 row and group pairs covered, 241172 fetches, 237644 evictions
+aimed  wrong rows: flat 20, stock 0 | largest error of a right answer 2.83e-04, of any 3.74e+00
+late   spread questions after the aimed rounds, pool not reset, in v1.1's batch sizes: 10 of 10 checks differ from stock, largest difference 3.32e-01 (45015 more fetches, 45015 more evictions)
+CAUGHT newp2 mode 1: planted row 8685 with the content of row 9049, asked 20 times, caught 20 times, named right 0 times, wrong elsewhere 0 (12 s)
+
+=== v1.3 with planted fault 3, mode 1
+[newp3 mode 1 plant 3] rows per question group 3148 to 3152; v1.1 batches: 4x32; most cold blocks in one: 3168 of 3528
+plain  largest value 0.629 | error against 64 bit: stock 3.50e-03 (question 288, median question 3.42e-03), flat 3.50e-03 (question 288, median question 3.42e-03), flat in v1.1's batches 5.17e-03
+plain  flat against stock 0.00e+00 | both in v1.1's batches 0.00e+00 | stock against itself in v1.1's batches 4.47e-03
+spread largest value 1.699 | error against 64 bit: stock 1.14e-02 (question 281, median question 3.21e-03), flat 1.14e-02 (question 281, median question 3.21e-03), flat in v1.1's batches 1.14e-02
+spread flat against stock 0.00e+00 | both in v1.1's batches 0.00e+00 | stock against itself in v1.1's batches 1.04e-02
+aimed  99 rounds, 811008 answers checked (659232 of fetched rows), 403344 and 403344 of 403344 row and group pairs covered, 241172 fetches, 237644 evictions
+aimed  wrong rows: flat 0, stock 0 | largest error of a right answer 2.83e-04, of any 2.83e-04
+late   spread questions after the aimed rounds, pool not reset, in v1.1's batch sizes: 10 of 10 checks differ from stock, largest difference 5.25e-01 (45015 more fetches, 45015 more evictions)
+CAUGHT newp3 mode 1: row 8685 got the content of row 9049 after the aimed rounds, seen in 10 of 10 late checks (12 s)
+
+=== v1.3 with planted fault 2, mode 2
+[newp2 mode 2 plant 2] rows per question group 4496 to 4536; v1.1 batches: 16x8; most cold blocks in one: 3207 of 3528
+plain  largest value 0.666 | error against 64 bit: stock 3.77e-03 (question 352, median question 3.51e-03), flat 3.77e-03 (question 352, median question 3.51e-03), flat in v1.1's batches 6.27e-03
+plain  flat against stock 1.79e-07 | both in v1.1's batches 1.79e-07 | stock against itself in v1.1's batches 3.01e-03
+spread largest value 1.581 | error against 64 bit: stock 1.56e-02 (question 32, median question 3.46e-03), flat 8.92e-02 (question 333, median question 3.50e-03), flat in v1.1's batches 8.90e-02
+spread flat against stock 8.85e-02 | both in v1.1's batches 8.86e-02 | stock against itself in v1.1's batches 1.45e-02
+WRONG round 16 question 8 head 0: wanted row 13104, error 3.75, nearest row 33133 (off by 0.00)
+WRONG round 16 question 8 head 8: wanted row 13104, error 3.43, nearest row 36298 (off by 2.00)
+WRONG round 16 question 12 head 0: wanted row 13104, error 3.75, nearest row 33133 (off by 0.00)
+WRONG round 16 question 12 head 8: wanted row 13104, error 3.43, nearest row 36298 (off by 2.00)
+WRONG round 26 question 474 head 4: wanted row 13104, error 3.75, nearest row 33133 (off by 0.00)
+WRONG round 26 question 474 head 12: wanted row 13104, error 3.43, nearest row 36298 (off by 2.00)
+aimed  142 rounds, 1163264 answers checked (1008736 of fetched rows), 578096 and 578096 of 578096 row and group pairs covered, 1819890 fetches, 1816362 evictions
+aimed  wrong rows: flat 16, stock 0 | largest error of a right answer 2.83e-04, of any 3.75e+00
+late   spread questions after the aimed rounds, pool not reset, in v1.1's batch sizes: 10 of 10 checks differ from stock, largest difference 1.03e-01 (570401 more fetches, 570401 more evictions)
+CAUGHT newp2 mode 2: planted row 13104 with the content of row 13468, asked 16 times, caught 16 times, named right 0 times, wrong elsewhere 0 (18 s)

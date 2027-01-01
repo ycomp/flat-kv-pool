@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """
 Exhaustive automated claim verifier (research-paper standard).
 Verifies:
@@ -177,6 +177,10 @@ def main() -> int:
 
     # 3. Verify Summary blockquote independently
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    import build_v13
+    v13_problems = build_v13.verify(readme)
+    if v13_problems:
+        fail("; ".join(v13_problems))
     lines = readme.splitlines()
     summary_block = "\n".join(ln for ln in lines if ln.startswith(">"))
     if not summary_block:

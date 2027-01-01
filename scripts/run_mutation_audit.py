@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Planted-bug mutation audit (research-paper standard).
-Copies the draft into a scratch directory, plants 11 realistic bugs one at a time across:
+Copies the draft into a scratch directory, plants 20 realistic bugs one at a time across:
   - Headline README numbers, Part A non-headline cells, and multi-GPU cells
   - SVG chart bar geometry (without changing text labels)
   - Pre-registered PLAN.md, unified patch, and pinned prompts_50.json
@@ -154,6 +154,53 @@ def main() -> int:
             p.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
 
         test_mutation("M12: Replaced CUDA 3j-3 max_abs_diff=0.000e+00 with diff=1.000e+00", "evidence/step5-cuda-check.json", mut_cuda_3j_renamed_diff)
+
+        # M13-M20: v1.3
+        V3_EV = "evidence/v13-attention-step.json"
+
+        def readme_block(change):
+            def mut(p: pathlib.Path):
+                t = p.read_text(encoding="utf-8")
+                i, j = t.index("<!-- v1.3 start"), t.index("<!-- v1.3 end")
+                new = change(t[i:j])
+                assert new != t[i:j]
+                p.write_text(t[:i] + new + t[j:], encoding="utf-8")
+            return mut
+
+        def evidence(change):
+            def mut(p: pathlib.Path):
+                d = json.loads(p.read_text(encoding="utf-8"))
+                change(d)
+                p.write_text(json.dumps(d, indent=1) + "\n", encoding="utf-8")
+            return mut
+
+        def last_digit(text, pattern):
+            m = re.search(pattern, text)
+            assert m
+            k = m.end(1) - 1
+            return text[:k] + str((int(text[k]) + 1) % 10) + text[k + 1:]
+
+        def swap_versions(d):
+            other = {"v1.1": "v1.3", "v1.3": "v1.1"}
+            for r in d["runs"]:
+                r["version"] = other[r["version"]]
+
+        def raw_digit(d):
+            for r in d["runs"]:
+                if r["version"] == "v1.3":
+                    r["flat_ms"] += 0.001
+
+        def drop_round(d):
+            d["runs"] = [r for r in d["runs"] if r["round"] != 3]
+
+        test_mutation("M13: Last digit of a v1.3 table number changed", "README.md", readme_block(lambda t: last_digit(t, r"\| 128K \| (\d+\.\d\d\d)")))
+        test_mutation("M14: v1.1 and v1.3 swapped in the raw runs", V3_EV, evidence(swap_versions))
+        test_mutation("M15: Every raw v1.3 time changed by 0.001 ms", V3_EV, evidence(raw_digit))
+        test_mutation("M16: A case where v1.3 is slower than stock written as faster", "README.md", readme_block(lambda t: t.replace("- **Slower:**", "- **Faster too:**", 1)))
+        test_mutation("M17: A round removed from the raw runs", V3_EV, evidence(drop_round))
+        test_mutation("M18: Last digit of a gain in the v1.3 summary changed", "README.md", readme_block(lambda t: last_digit(t, r"\*\*Writing, rows already in the pool:\*\* (\d+\.\d)")))
+        test_mutation("M19: Changed the v1.3 facts file", "evidence/v13-facts.json", evidence(lambda d: d.update(day="January 1, 2026")))
+        test_mutation("M20: Tampered patch checksum file", "patches/flat-kv-pool-b13526.patch.sha256", lambda p: p.write_text("0" * 64 + "\n", encoding="utf-8"))
 
     # Confirm unmodified draft still passes
     rc_clean, _ = run_cmd([sys.executable, "-B", str(ROOT / "check_claims.py")], cwd=ROOT)

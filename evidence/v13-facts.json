@@ -1,0 +1,31 @@
+{
+ "day": "December 31, 2026",
+ "patch_sha256": "4afffbc12425f16cee700505fa8a6b2895e87c038696f04ac1759c2ccfbbc73c",
+ "pieces": {
+  "conversion_write_ms_128k": {
+   "before": 0.348,
+   "after": 0.123
+  },
+  "update_us_256k": {
+   "before": 20.8,
+   "after": 14.7
+  },
+  "heavy_fetch_ms_128k": {
+   "before": 38.05,
+   "after": 10.9
+  },
+  "note": "RTX 2060, medians; each piece timed alone against the version without it. The heavy-fetch number is from just before a last one-flag fix in the planner."
+ },
+ "tests": {
+  "row_answers": 1974272,
+  "row_spread_3080": 0.0143,
+  "stock_self_3080": 0.0136,
+  "planted_3080": 2,
+  "planted_2060": 4,
+  "unit_tests_pass": true,
+  "memcheck_errors": 0,
+  "synccheck_errors": 0,
+  "racecheck_hazards": 0,
+  "initcheck_errors": 0
+ }
+}

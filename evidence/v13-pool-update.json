@@ -1,0 +1,90 @@
+{
+ "what": "General pool-update kernel used past 65,536 groups or 3,584 pool slots: old (one thread) against new (256 threads), side by side in one program",
+ "gpu": "NVIDIA GeForce RTX 2060 6 GB (sm_75), Linux",
+ "date": "2026-12-31",
+ "runs_of_the_program": 1,
+ "compared_after_every_step": "complete pool state (group table, LRU order and slots, ring, counters, miss list), overflow flag, and mapped rows on steps that map rows",
+ "timing": "median GPU time per call from CUDA events, half of the calls map 16,384 rows (a real single-token step maps about 2,300), old kernel always first; one process on a shared card",
+ "not_shown": "tokens per second in a whole model",
+ "shapes": [
+  {
+   "context_cells": 262148,
+   "pool_slots": 6,
+   "steps": 200,
+   "steps_over_limit": 18,
+   "steps_exactly_full": 29,
+   "evictions": 422,
+   "misses": 428,
+   "state_identical_after_every_step": true,
+   "old_kernel_median_us": 266.2,
+   "new_kernel_median_us": 17.9,
+   "ratio": 14.9
+  },
+  {
+   "context_cells": 262147,
+   "pool_slots": 257,
+   "steps": 200,
+   "steps_over_limit": 20,
+   "steps_exactly_full": 8,
+   "evictions": 17015,
+   "misses": 17272,
+   "state_identical_after_every_step": true,
+   "old_kernel_median_us": 359.8,
+   "new_kernel_median_us": 27.1,
+   "ratio": 13.3
+  },
+  {
+   "context_cells": 524288,
+   "pool_slots": 7057,
+   "steps": 200,
+   "steps_over_limit": 22,
+   "steps_exactly_full": 6,
+   "evictions": 428551,
+   "misses": 435608,
+   "state_identical_after_every_step": true,
+   "old_kernel_median_us": 2651.5,
+   "new_kernel_median_us": 92.2,
+   "ratio": 28.8
+  },
+  {
+   "context_cells": 1048576,
+   "pool_slots": 1000,
+   "steps": 200,
+   "steps_over_limit": 19,
+   "steps_exactly_full": 10,
+   "evictions": 69366,
+   "misses": 70366,
+   "state_identical_after_every_step": true,
+   "old_kernel_median_us": 851.5,
+   "new_kernel_median_us": 27.9,
+   "ratio": 30.5
+  },
+  {
+   "context_cells": 65536,
+   "pool_slots": 5000,
+   "steps": 200,
+   "steps_over_limit": 18,
+   "steps_exactly_full": 10,
+   "evictions": 229688,
+   "misses": 234688,
+   "state_identical_after_every_step": true,
+   "old_kernel_median_us": 1535.2,
+   "new_kernel_median_us": 49.5,
+   "ratio": 31.0
+  },
+  {
+   "context_cells": 1000,
+   "pool_slots": 100,
+   "steps": 200,
+   "steps_over_limit": 19,
+   "steps_exactly_full": 9,
+   "evictions": 3743,
+   "misses": 3843,
+   "state_identical_after_every_step": true,
+   "old_kernel_median_us": 36.9,
+   "new_kernel_median_us": 13.0,
+   "ratio": 2.8
+  }
+ ],
+ "total_steps": 1200
+}
